@@ -36,8 +36,14 @@ function toRow(r: RepoDbRow): ServerRepoRow {
 export class PostgresServerRegistry implements ServerRegistry {
   private constructor(private readonly pool: Pool) {}
 
-  static async connect(url: string): Promise<PostgresServerRegistry> {
+  /** @param opts.onError receives errors from idle pooled clients (e.g. a Postgres restart);
+   *  without a listener pg-pool's 'error' emit would crash the process. */
+  static async connect(url: string, opts: { onError?: (err: Error) => void } = {}): Promise<PostgresServerRegistry> {
     const pool = new Pool({ connectionString: url, max: 10 });
+    pool.on('error', (err) => {
+      if (opts.onError) opts.onError(err);
+      else console.error(`[cg-server] postgres pool error: ${err.message}`);
+    });
     const reg = new PostgresServerRegistry(pool);
     try {
       await reg.tx(async (c) => {
@@ -117,8 +123,10 @@ export class PostgresServerRegistry implements ServerRegistry {
 
   async dropRepo(repoId: string): Promise<string[]> {
     return this.tx(async (c) => {
-      const { rows } = await c.query<{ version: string }>('DELETE FROM snapshot_versions WHERE repo_id = $1 RETURNING version', [repoId]);
+      // Lock/delete the repo row FIRST: this waits for any in-flight advance to commit, and the
+      // next statement (a fresh READ COMMITTED snapshot) then sees the version it inserted.
       await c.query('DELETE FROM repos WHERE repo_id = $1', [repoId]);
+      const { rows } = await c.query<{ version: string }>('DELETE FROM snapshot_versions WHERE repo_id = $1 RETURNING version', [repoId]);
       return rows.map((r) => r.version);
     });
   }

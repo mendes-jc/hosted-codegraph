@@ -116,3 +116,39 @@ for (const [name, make, enabled] of impls) {
     });
   });
 }
+
+describe.skipIf(!PG_URL)('PostgresServerRegistry review fixes', () => {
+  it('dropRepo racing an uncommitted advance still returns and removes the new version', async () => {
+    const { Client } = await import('pg');
+    const reg = await PostgresServerRegistry.connect(PG_URL!);
+    pgRegistries.push(reg);
+    await reg.truncateForTests();
+    const [v1, v2] = [randomUUID(), randomUUID()];
+    await reg.advance('acme/race', null, meta(v1));
+    const other = new Client({ connectionString: PG_URL });
+    await other.connect();
+    try {
+      // Simulate an advance in flight: row locked, v2 inserted, not yet committed.
+      await other.query('BEGIN');
+      await other.query("UPDATE repos SET current_version = $1 WHERE repo_id = 'acme/race'", [v2]);
+      await other.query("INSERT INTO snapshot_versions (repo_id, version) VALUES ('acme/race', $1)", [v2]);
+      const drop = reg.dropRepo('acme/race');
+      await new Promise((r) => setTimeout(r, 150));
+      await other.query('COMMIT');
+      expect((await drop).sort()).toEqual([v1, v2].sort());
+      expect(await reg.listVersions('acme/race')).toEqual([]);
+      expect(await reg.getRepo('acme/race')).toBeNull();
+    } finally {
+      await other.end();
+    }
+  });
+
+  it('an idle-client pool error is reported, not thrown (a Postgres restart must not crash the server)', async () => {
+    const seen: Error[] = [];
+    const reg = await PostgresServerRegistry.connect(PG_URL!, { onError: (e) => seen.push(e) });
+    pgRegistries.push(reg);
+    const pool = (reg as unknown as { pool: import('events').EventEmitter }).pool;
+    expect(() => pool.emit('error', new Error('terminating connection due to administrator command'))).not.toThrow();
+    expect(seen.map((e) => e.message)).toEqual(['terminating connection due to administrator command']);
+  });
+});

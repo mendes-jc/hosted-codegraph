@@ -41,7 +41,7 @@ export class MemoryServerRegistry implements ServerRegistry {
   private readonly versions = new Map<string, string[]>();
 
   async listRepos(): Promise<ServerRepoRow[]> {
-    return [...this.repos.values()].sort((a, b) => (a.repoId < b.repoId ? -1 : a.repoId > b.repoId ? 1 : 0)).map((r) => ({ ...r }));
+    return [...this.repos.values()].sort((a, b) => (a.repoId < b.repoId ? -1 : a.repoId > b.repoId ? 1 : 0)).map((r) => ({ ...r, languages: [...r.languages] }));
   }
 
   async getRepo(repoId: string): Promise<ServerRepoRow | null> {
