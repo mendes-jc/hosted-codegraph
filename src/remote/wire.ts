@@ -22,6 +22,12 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/** Own-property assignment that is safe for a "__proto__" data key (plain
+ *  `out[k] = v` would set the prototype instead of storing the key). */
+function put(out: Record<string, unknown>, k: string, v: unknown): void {
+  Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
+}
+
 function toWire(value: unknown): unknown {
   if (value instanceof Map) {
     return { $map: [...value.entries()].map(([k, v]) => [toWire(k), toWire(v)]) };
@@ -37,7 +43,7 @@ function toWire(value: unknown): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
       if (v === undefined) continue;
-      out[k] = toWire(v);
+      put(out, k, toWire(v));
     }
     return Object.keys(out).some((k) => TAGS.includes(k)) ? { $obj: out } : out;
   }
@@ -57,12 +63,12 @@ function fromWire(value: unknown): unknown {
       }
       if (keys[0] === '$obj' && isPlainObject(value.$obj)) {
         const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(value.$obj)) out[k] = fromWire(v);
+        for (const [k, v] of Object.entries(value.$obj)) put(out, k, fromWire(v));
         return out;
       }
     }
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) out[k] = fromWire(v);
+    for (const [k, v] of Object.entries(value)) put(out, k, fromWire(v));
     return out;
   }
   return value;

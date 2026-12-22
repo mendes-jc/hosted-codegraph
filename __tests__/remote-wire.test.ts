@@ -30,6 +30,21 @@ describe('wire codec', () => {
     expect(decodeWire(encodeWire(value))).toEqual(value);
   });
 
+  it('round-trips non-string Map keys and Maps nested in arrays and Sets', () => {
+    const value = [new Map<unknown, unknown>([[1, 'a'], [null, new Set([new Map([['k', [1]]])])]])];
+    expect(decodeWire(encodeWire(value))).toEqual(value);
+  });
+
+  it('keeps an own "__proto__" data key (e.g. from JSON-parsed node metadata) without touching the prototype', () => {
+    const value = JSON.parse('{"__proto__":{"x":1},"a":2}');
+    const out = decodeWire<Record<string, unknown>>(encodeWire({ meta: value }));
+    const meta = out.meta as Record<string, unknown>;
+    expect(Object.keys(meta)).toEqual(['__proto__', 'a']);
+    expect(Object.getPrototypeOf(meta)).toBe(Object.prototype);
+    expect(Object.getOwnPropertyDescriptor(meta, '__proto__')?.value).toEqual({ x: 1 });
+    expect(({} as Record<string, unknown>).x).toBeUndefined();
+  });
+
   it('round-trips top-level Map and Set and plain scalars', () => {
     expect(decodeWire(encodeWire(new Map([['k', 1]])))).toEqual(new Map([['k', 1]]));
     expect(decodeWire(encodeWire(new Set([1, 2])))).toEqual(new Set([1, 2]));
