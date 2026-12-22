@@ -15,8 +15,10 @@
  */
 
 import * as http from 'http';
+import { promises as fsp } from 'fs';
 import { randomUUID } from 'crypto';
 import { PassThrough } from 'stream';
+import { pipeline } from 'stream/promises';
 import { encodeWire, decodeWire } from '../remote/wire';
 import { AuthError, AuthUnavailableError, type JwtVerifier, type Principal, type RepoAccessPolicy } from './auth';
 import { dispatchQuery, MethodNotAllowedError } from './dispatch';
@@ -26,7 +28,7 @@ import { isValidRepoId } from './repo-id';
 import type { ServerRegistry } from './registry';
 import type { RepoPool } from './repo-pool';
 import { PayloadTooLargeError, type SnapshotStore } from './snapshot-store';
-import { validateSnapshot, SnapshotInvalidError } from './validate-snapshot';
+import { validateSnapshotOffThread, SnapshotInvalidError } from './validate-snapshot';
 
 export interface AppDeps {
   registry: ServerRegistry;
@@ -41,6 +43,9 @@ export interface AppDeps {
 
 /** Query request bodies are small (method + args); anything larger is abuse. */
 export const MAX_QUERY_BODY_BYTES = 1024 * 1024;
+/** After refusing a request, read at most this much more of its body before dropping the connection. */
+const ABANDON_DRAIN_BYTES = 16 * 1024 * 1024;
+const ABANDON_DRAIN_MS = 2000;
 /** Keep the current and the previous snapshot of each repo. */
 const KEEP_VERSIONS = 2;
 
@@ -86,25 +91,39 @@ function etagValue(h: string): string {
   return h.trim().replace(/^W\//, '').replace(/^"(.*)"$/, '$1');
 }
 
-/** Read a small body. Past `max` it stops buffering but keeps draining (never destroys
- *  the request, so the client still receives the 413 cleanly), then rejects. */
+/** Read a small body; reject with 413 the moment it passes `max` (the caller's
+ *  error path then answers and abandons the rest of the body). */
 function readBody(req: http.IncomingMessage, max: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let size = 0;
-    let over = false;
-    req.on('data', (chunk: Buffer) => {
+    const onData = (chunk: Buffer) => {
       size += chunk.length;
-      if (size > max) over = true;
-      if (!over) chunks.push(chunk);
-    });
-    req.once('end', () =>
-      over
-        ? reject(new ServerHttpError('payload_too_large', `request body exceeds ${max} bytes`))
-        : resolve(Buffer.concat(chunks).toString('utf-8'))
-    );
+      if (size > max) {
+        req.off('data', onData);
+        reject(new ServerHttpError('payload_too_large', `request body exceeds ${max} bytes`));
+        return;
+      }
+      chunks.push(chunk);
+    };
+    req.on('data', onData);
+    req.once('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
     req.once('error', reject);
   });
+}
+
+/** A request we have answered without reading its whole body: drain a bounded amount
+ *  (so the client can read our response), then drop the connection. */
+function abandonBody(req: http.IncomingMessage): void {
+  if (req.complete) return;
+  let drained = 0;
+  const drop = () => req.socket?.destroy();
+  req.on('data', (c: Buffer) => {
+    drained += c.length;
+    if (drained > ABANDON_DRAIN_BYTES) drop();
+  });
+  setTimeout(drop, ABANDON_DRAIN_MS).unref();
+  req.resume();
 }
 
 export function createApp(deps: AppDeps): http.Server {
@@ -147,6 +166,11 @@ export function createApp(deps: AppDeps): http.Server {
       return;
     }
     if (route === 'unknown') throw new ServerHttpError('not_found', 'no such route');
+    if (route === 'metrics' && deps.metricsPublic) {
+      res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
+      res.end(metrics.render(pool.size()));
+      return;
+    }
 
     const repo = rawRepo !== undefined ? decodeRepo(rawRepo) : undefined;
     ctx.repo = repo;
@@ -157,7 +181,7 @@ export function createApp(deps: AppDeps): http.Server {
 
     switch (route) {
       case 'metrics': {
-        if (!deps.metricsPublic) need(policy.canAdmin(principal));
+        need(policy.canAdmin(principal));
         const text = metrics.render(pool.size());
         res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
         res.end(text);
@@ -239,9 +263,8 @@ export function createApp(deps: AppDeps): http.Server {
           throw err;
         });
         res.writeHead(200, { 'content-type': 'application/gzip', etag: `"${version}"` });
-        stream.on('error', () => res.destroy());
-        stream.pipe(res);
-        await new Promise<void>((r) => res.once('close', () => r()));
+        // pipeline (not pipe) destroys the file stream when the client disconnects.
+        await pipeline(stream as NodeJS.ReadableStream, res).catch(() => undefined);
         return;
       }
       case 'snapshot_put': {
@@ -265,12 +288,17 @@ export function createApp(deps: AppDeps): http.Server {
         // PassThrough, not the request — the client still gets a clean 413.
         const body = new PassThrough();
         req.pipe(body);
+        // pipe() does not forward an abort: without this a cancelled upload never settles.
+        const onClose = () => {
+          if (!req.complete) body.destroy(new Error('client aborted the upload'));
+        };
+        req.once('close', onClose);
         try {
           await snapshots.put(repo!, version, body, deps.maxSnapshotBytes);
         } catch (err) {
           req.unpipe(body);
-          req.resume();
           await snapshots.delete(repo!, version).catch(() => undefined);
+          if (req.destroyed && !req.complete) throw new ServerHttpError('bad_request', 'client aborted the upload');
           if (err instanceof PayloadTooLargeError) {
             metrics.publish('too_large');
             throw new ServerHttpError('payload_too_large', err.message);
@@ -281,8 +309,8 @@ export function createApp(deps: AppDeps): http.Server {
         let sizeBytes: number;
         try {
           const dbPath = await snapshots.materialize(repo!, version);
-          schemaVersion = validateSnapshot(dbPath).schemaVersion; // full integrity check, once
-          sizeBytes = (await import('fs')).statSync(dbPath).size;
+          schemaVersion = (await validateSnapshotOffThread(dbPath)).schemaVersion; // full integrity check, once, off-thread
+          sizeBytes = (await fsp.stat(dbPath)).size;
         } catch (err) {
           await snapshots.delete(repo!, version).catch(() => undefined);
           if (err instanceof SnapshotInvalidError || err instanceof PayloadTooLargeError || (err as NodeJS.ErrnoException).code === 'Z_DATA_ERROR' || (err as NodeJS.ErrnoException).code === 'Z_BUF_ERROR') {
@@ -299,16 +327,28 @@ export function createApp(deps: AppDeps): http.Server {
         const ev = req.headers['x-cg-extractor-version'];
         const extractorVersion = typeof ev === 'string' && ev.length <= 64 ? ev : null;
 
-        const moved = await registry.advance(repo!, expected, { version, headSha, languages, extractorVersion, schemaVersion, sizeBytes });
+        let moved: Awaited<ReturnType<ServerRegistry['advance']>>;
+        try {
+          moved = await registry.advance(repo!, expected, { version, headSha, languages, extractorVersion, schemaVersion, sizeBytes });
+        } catch (err) {
+          await snapshots.delete(repo!, version).catch(() => undefined);
+          metrics.publish('error');
+          throw err;
+        }
         if (moved === 'conflict') {
           await snapshots.delete(repo!, version).catch(() => undefined);
           metrics.publish('conflict');
           throw new ServerHttpError('version_conflict', 'another publish landed first; pull, sync and publish again');
         }
         // GC: keep the newest KEEP_VERSIONS. Delete the file first so a failure never orphans it.
-        const stale = (await registry.listVersions(repo!)).slice(KEEP_VERSIONS);
-        for (const v of stale) await snapshots.delete(repo!, v);
-        await registry.forgetVersions(repo!, stale);
+        // Best effort: the publish has landed; a GC failure is logged and retried by the next publish.
+        try {
+          const stale = (await registry.listVersions(repo!)).slice(KEEP_VERSIONS);
+          for (const v of stale) await snapshots.delete(repo!, v);
+          await registry.forgetVersions(repo!, stale);
+        } catch (err) {
+          deps.log({ level: 'warn', route: ctx.route, repo, msg: 'snapshot GC failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+        }
         metrics.publish('ok');
         sendJson(res, 201, { version }, { etag: `"${version}"` });
         return;
@@ -316,21 +356,26 @@ export function createApp(deps: AppDeps): http.Server {
     }
   }
 
-  return http.createServer((req, res) => {
+  const server = http.createServer({ requestTimeout: 0, headersTimeout: 30_000 }, (req, res) => {
     const t0 = Date.now();
     const ctx: Ctx = { route: 'unknown' };
-    res.once('finish', () => {
+    // 'close' (not 'finish') so aborted and destroyed responses are logged too.
+    res.once('close', () => {
       metrics.request(ctx.route, res.statusCode);
       deps.log({ method: req.method, route: ctx.route, repo: ctx.repo, status: res.statusCode, ms: Date.now() - t0, sub: ctx.sub });
     });
     handle(req, res, ctx).catch((err) => {
       if (err instanceof ServerHttpError) {
         sendError(res, err);
-        if (!req.complete) req.resume(); // drain an unread body so the connection stays usable
+        abandonBody(req);
         return;
       }
       deps.log({ level: 'error', route: ctx.route, repo: ctx.repo, error: String((err as Error)?.message ?? err).slice(0, 500) });
       sendError(res, new ServerHttpError('internal', 'internal server error'));
     });
   });
+  // Uploads of large snapshots can legitimately take longer than Node's 5-minute
+  // request timeout; an idle socket (no bytes for 2 minutes) is still dropped.
+  server.setTimeout(120_000);
+  return server;
 }

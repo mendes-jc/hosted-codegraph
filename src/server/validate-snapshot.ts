@@ -66,3 +66,41 @@ export function validateSnapshot(dbPath: string, opts: { integrityCheck?: boolea
     db.close();
   }
 }
+
+/** Worker body (plain CommonJS so it runs from both the TS sources and dist/). */
+const QUICK_CHECK_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { DatabaseSync } = require('node:sqlite');
+let out;
+try {
+  const db = new DatabaseSync(workerData, { readOnly: true });
+  try {
+    const row = db.prepare('PRAGMA quick_check').get();
+    out = { ok: true, check: row ? String(Object.values(row)[0]) : 'no result' };
+  } finally {
+    db.close();
+  }
+} catch (e) {
+  out = { ok: false, error: String((e && e.message) || e) };
+}
+parentPort.postMessage(out);
+`;
+
+/**
+ * validateSnapshot with the full-page integrity check run in a worker thread, so
+ * checking a multi-GB upload never stalls every other request on the event loop.
+ */
+export async function validateSnapshotOffThread(dbPath: string): Promise<{ schemaVersion: number }> {
+  const { Worker } = await import('worker_threads');
+  const res = await new Promise<{ ok: boolean; check?: string; error?: string }>((resolve, reject) => {
+    const w = new Worker(QUICK_CHECK_WORKER, { eval: true, workerData: dbPath, stderr: true });
+    w.once('message', resolve);
+    w.once('error', reject);
+    w.once('exit', (code) => {
+      if (code !== 0) reject(new Error(`integrity-check worker exited with code ${code}`));
+    });
+  });
+  if (!res.ok) throw new SnapshotInvalidError(`snapshot is not a valid SQLite database: ${res.error}`);
+  if (res.check !== 'ok') throw new SnapshotInvalidError(`snapshot failed integrity check: ${res.check}`);
+  return validateSnapshot(dbPath, { integrityCheck: false });
+}
