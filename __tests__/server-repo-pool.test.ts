@@ -200,3 +200,54 @@ describe('RepoPool + dispatch', () => {
     }
   });
 });
+
+describe('RepoPool review fixes', () => {
+  it('an older version finishing its open after a newer one does not displace the newer handle', async () => {
+    let releaseV1!: () => void;
+    const v1Gate = new Promise<void>((r) => (releaseV1 = r));
+    const gated = {
+      ...store,
+      materialize: async (repo: string, v: string) => {
+        if (v === V1) await v1Gate;
+        return store.materialize(repo, v);
+      },
+    } as unknown as LocalDiskSnapshotStore;
+    const pool = new RepoPool(gated, 4, 0);
+    try {
+      const p1 = pool.get('acme/fx', V1);
+      const h2 = await pool.get('acme/fx', V2);
+      releaseV1();
+      const h1 = await p1;
+      expect(h2.isClosed()).toBe(false);
+      expect(pool.size()).toBe(1);
+      expect(await pool.get('acme/fx', V2)).toBe(h2);
+      expect(h1.isClosed()).toBe(true); // stale open is not kept
+    } finally {
+      pool.close();
+    }
+  });
+
+  it('pool opens skip the full-page integrity check (done at upload); validateSnapshot can still run it', async () => {
+    // A snapshot whose LAST pages are corrupt: structure reads (sqlite_master, schema_versions) still work.
+    const p = await storeMutated(V3, (db) => {
+      const { db: h } = createDatabase(db);
+      h.exec('CREATE TABLE zz_padding (b BLOB); ');
+      const ins = h.prepare('INSERT INTO zz_padding VALUES (?)');
+      for (let i = 0; i < 64; i++) ins.run(Buffer.alloc(4000, i));
+      h.close();
+      const buf = fs.readFileSync(db);
+      buf.fill(0x5a, buf.length - 4096 * 8 + 100, buf.length - 100); // scribble inside the tail pages
+      fs.writeFileSync(db, buf);
+    });
+    expect(() => validateSnapshot(p)).toThrow(SnapshotInvalidError);
+    expect(validateSnapshot(p, { integrityCheck: false }).schemaVersion).toBeGreaterThan(0);
+    const pool = new RepoPool(store, 4, 0);
+    try {
+      const h = await pool.get('acme/fx', V3);
+      expect(h.isClosed()).toBe(false);
+    } finally {
+      pool.close();
+      await store.delete('acme/fx', V3);
+    }
+  });
+});

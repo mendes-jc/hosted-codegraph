@@ -53,6 +53,9 @@ export class RepoPool {
   /** key `repoId@version` → handle; Map order = LRU order (oldest first). */
   private readonly handles = new Map<string, SnapshotHandle>();
   private readonly opening = new Map<string, Promise<SnapshotHandle>>();
+  /** Per-repo open generation: the gen of the latest open STARTED, and of the handle now pooled. */
+  private readonly startedGen = new Map<string, number>();
+  private readonly pooledGen = new Map<string, number>();
 
   /** @param graceMs delay before closing a retired handle (0 = close immediately). */
   constructor(
@@ -71,10 +74,18 @@ export class RepoPool {
     }
     const inFlight = this.opening.get(key);
     if (inFlight) return inFlight;
+    const gen = (this.startedGen.get(repoId) ?? 0) + 1;
+    this.startedGen.set(repoId, gen);
     const p = (async () => {
       const dbPath = await this.snapshots.materialize(repoId, version);
-      validateSnapshot(dbPath);
+      validateSnapshot(dbPath, { integrityCheck: false }); // full check ran at upload
       const h = new SnapshotHandle(repoId, version, createDatabase(dbPath, { readOnly: true }).db);
+      if (gen < (this.pooledGen.get(repoId) ?? 0)) {
+        // A newer open for this repo finished first: serve this request, keep the newer handle pooled.
+        this.retire(h);
+        return h;
+      }
+      this.pooledGen.set(repoId, gen);
       for (const [k, old] of this.handles) {
         if (old.repoId === repoId) {
           this.handles.delete(k);
@@ -98,6 +109,7 @@ export class RepoPool {
   }
 
   evict(repoId: string): void {
+    this.pooledGen.delete(repoId);
     for (const [k, h] of this.handles) {
       if (h.repoId === repoId) {
         this.handles.delete(k);

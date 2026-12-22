@@ -13,7 +13,13 @@ export class SnapshotInvalidError extends Error {
 
 const REQUIRED_TABLES = ['nodes', 'edges', 'files', 'project_metadata'] as const;
 
-export function validateSnapshot(dbPath: string): { schemaVersion: number } {
+/**
+ * @param opts.integrityCheck run `PRAGMA quick_check` (reads every page). Do it once, at
+ *   upload; the pool's per-open check skips it so a multi-GB snapshot never blocks
+ *   the event loop on the query path.
+ */
+export function validateSnapshot(dbPath: string, opts: { integrityCheck?: boolean } = {}): { schemaVersion: number } {
+  const integrityCheck = opts.integrityCheck ?? true;
   let db;
   try {
     db = createDatabase(dbPath, { readOnly: true }).db;
@@ -21,18 +27,25 @@ export function validateSnapshot(dbPath: string): { schemaVersion: number } {
     throw new SnapshotInvalidError(`snapshot is not a readable SQLite database: ${(err as Error).message}`);
   }
   try {
-    let check: string;
+    if (integrityCheck) {
+      let check: string;
+      try {
+        const row = db.prepare('PRAGMA quick_check').get() as Record<string, string> | undefined;
+        check = row ? String(Object.values(row)[0]) : 'no result';
+      } catch (err) {
+        throw new SnapshotInvalidError(`snapshot is not a valid SQLite database: ${(err as Error).message}`);
+      }
+      if (check !== 'ok') throw new SnapshotInvalidError(`snapshot failed integrity check: ${check}`);
+    }
+
+    let present: Set<string>;
     try {
-      const row = db.prepare('PRAGMA quick_check').get() as Record<string, string> | undefined;
-      check = row ? String(Object.values(row)[0]) : 'no result';
+      present = new Set(
+        (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name)
+      );
     } catch (err) {
       throw new SnapshotInvalidError(`snapshot is not a valid SQLite database: ${(err as Error).message}`);
     }
-    if (check !== 'ok') throw new SnapshotInvalidError(`snapshot failed integrity check: ${check}`);
-
-    const present = new Set(
-      (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as Array<{ name: string }>).map((r) => r.name)
-    );
     const missing = REQUIRED_TABLES.filter((t) => !present.has(t));
     if (missing.length > 0) throw new SnapshotInvalidError(`snapshot is missing required tables: ${missing.join(', ')}`);
 
