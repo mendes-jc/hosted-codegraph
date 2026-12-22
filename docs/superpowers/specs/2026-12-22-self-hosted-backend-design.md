@@ -91,24 +91,35 @@ Rejected:
 |---|---|---|
 | `cg-server` entry (`src/server/`) | HTTP routing (`node:http`, no framework), auth middleware, JSON errors | the units below |
 | `Auth` | Validate Keycloak JWTs (JWKS cache, refresh on unknown `kid`; check `iss`, `aud`, `exp`); map roles; consult `RepoAccessPolicy` | realm JWKS URL |
-| `SnapshotStore` (interface) | Put, get and list versioned snapshots; atomic pointer flip; delete after a grace period. v1: `LocalDiskSnapshotStore` | volume |
+| `SnapshotStore` (interface) | Put, get, list and delete versioned snapshots. v1: `LocalDiskSnapshotStore` (directories named by a hash of the repo id, so no path traversal) | volume |
 | `RepoPool` | LRU of read-only `SqliteStore` handles keyed by (repo, version); reopen when the pointer changes; close evicted handles | `SnapshotStore` |
-| `RegistryStore` (interface) | The current registry operations. v1: `PostgresRegistryStore` | Postgres |
+| `ServerRegistry` (interface) | Repos plus a compare-and-set on the current version pointer. v1: `PostgresServerRegistry`, plus `MemoryServerRegistry` for tests | Postgres |
 | `RepoAccessPolicy` (interface) | `canRead(user, repo)`, `canPublish`, `canAdmin`. v1: role-based only, every reader sees every repo | `Auth` claims |
 
-Snapshots are stored zstd-compressed and decompressed to a local cache
-directory to be opened. The pool opens files read-only.
+Snapshots are stored gzip-compressed (`node:zlib`; zstd is still
+experimental in Node 22) and decompressed to a local cache directory to be
+opened. The pool opens files read-only.
+
+The registry holds only **repos and snapshot versions**. The Spanner
+registry's cross-repo symbol tables (`symbol_defs`, `symbol_refs`) and job
+ledger are not ported: nothing in `src` reads them (`lookupSymbol` has no
+callers as of upstream `0be8aa4`).
 
 ### 4.2 Client units
 
-- Backend kind becomes `'cloud' | 'omni' | 'server'`. The `server` profile is
-  `{ backend: "server", url, keycloak: { issuer, clientId } }` in
-  `~/.config/spannercg/config.json`.
-- **`HttpStore`** implements `GraphStore`, plus any extra methods attach mode
-  calls on the remote store (`getRemoteGraphOps`). Each call is
-  `POST /v1/repos/:id/query { method, args }`. The method list comes from
-  `GraphStoreMethodName`, so the server allowlist and the client stay in step
-  by construction.
+- A separate `server` block, `{ url, issuer, clientId }`, in
+  `~/.config/spannercg/config.json` (env: `SPANNERCG_SERVER_URL`,
+  `SPANNERCG_OIDC_ISSUER`, `SPANNERCG_OIDC_CLIENT_ID`,
+  `SPANNERCG_OIDC_CLIENT_SECRET`). It is kept apart from the Spanner
+  `backend` kind so the Spanner and Omni code paths and their types stay
+  untouched. When a server profile exists, attach mode uses it.
+- **`HttpStore`** implements `GraphStore`, plus `getFileContents` (stored
+  source bodies), `setProjectNameTokens`, `getProjectNameTokens` and `close`.
+  Each call is `POST /v1/repos/:id/query { method, args, projectNameTokens }`.
+  The method list comes from a runtime `GRAPH_STORE_METHODS` array checked
+  against `GraphStoreMethodName`, so the server allowlist and the client stay
+  in step by construction. `getRemoteGraphOps()` returns `null` for this
+  store (it is only a Spanner GQL fast path; every caller falls back).
 - **Token provider:** device-code login on `connect`. The refresh token goes
   in `~/.config/spannercg/credentials.json` (0600) and is refreshed silently.
   In CI, a client-credentials token comes from `CG_CLIENT_ID` and
@@ -126,24 +137,35 @@ that attach mode, the portal and the MCP tools call outside `GraphStore`.
 
 1. Get a client-credentials token.
 2. `spannercg index [--scip …]` builds `.spannercg/spannercg.db` locally.
-3. `PUT /v1/repos/:id/snapshot` with a compressed body, `If-Match:
-   <version>` (or `If-None-Match: *` for a new repo), and metadata `head_sha`,
-   `languages`, `extractor_version`, `schema_version`.
-4. The server stores the file as a new version, then validates it: it opens
-   read-only, the schema version is supported, and `PRAGMA quick_check`
-   passes. If validation fails, the server returns `snapshot_invalid` and
-   deletes the file.
-5. The server **derives registry rows from the snapshot** using the existing
-   `registry-push` derivation, then upserts the registry rows and moves the
-   snapshot pointer in **one Postgres transaction**.
-6. It returns `{ version }`. A stale `If-Match` returns `409
+3. `spannercg publish` makes a consistent single-file copy (`VACUUM INTO`),
+   adds a `file_contents(path, content, content_hash)` table holding
+   hash-verified source bodies (the same truthfulness gate and size cap as
+   Spanner `--store-source`; `--no-source` skips it), and gzips it.
+   Engineers without a checkout get source bodies from this table.
+4. `PUT /v1/repos/:id/snapshot` with the gzip body, `If-Match: "<version>"`
+   (or `If-None-Match: *` for a new repo), and metadata headers `head_sha`,
+   `languages`, `extractor_version`. The version comes from
+   `.spannercg/server-version`, written by the last `publish` or `pull`.
+5. The server stores the file as a new version, then validates it: it opens
+   read-only, the schema version equals the server's
+   `CURRENT_SCHEMA_VERSION`, `PRAGMA quick_check` passes, and the required
+   tables exist. If validation fails, the server returns `snapshot_invalid`
+   and deletes the file.
+6. The server moves the repo's current-version pointer with a
+   compare-and-set in Postgres (`WHERE current_version IS NOT DISTINCT FROM
+   $expected`). It keeps the current and previous versions and deletes older
+   ones.
+7. It returns `{ version }`. A stale `If-Match` returns `409
    version_conflict`.
 
 ### 5.2 Sync
 
-`GET /v1/repos/:id/snapshot` (`If-None-Match` skips the download when the CI
-cache is current) → existing local incremental `sync` → `PUT` with
-`If-Match`. On `409`, download again and retry once, then fail the job.
+`spannercg pull` (`GET /v1/repos/:id/snapshot`; `If-None-Match` returns 304
+when the CI cache is current) → the existing local incremental `sync` →
+`spannercg publish` (`PUT` with `If-Match`). On `409`, the documented CI
+recipe pulls, syncs and publishes once more, then fails the job. `pull`
+refuses to overwrite a local index that has no `.spannercg/server-version`
+marker unless `--force` is given.
 
 ### 5.3 Read
 
@@ -154,11 +176,13 @@ level. The server checks auth and the access policy, then dispatches to
 
 ### 5.4 Registry and administration
 
-- `GET /v1/repos` lists repos (`spannercg repos`, MCP `spannercg_list_repos`).
-- `GET /v1/symbols/...` handles cross-repo symbol lookups, covering the
-  current registry read operations.
-- `DELETE /v1/repos/:id` (`cg-admin`) deletes registry rows; snapshots are
-  deleted after a grace period.
+- `GET /v1/repos` lists repos (`spannercg repos`, MCP `spannercg_list_repos`
+  and `repo`-routed tool calls).
+- `DELETE /v1/repos/:id` (`cg-admin`) deletes the registry row and all of
+  the repo's snapshots.
+- Repo ids are `owner/name` style and travel URL-encoded as one path segment.
+  The server accepts only `^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$`, at most 128
+  characters, with no `.` or `..` segments.
 
 ## 6. Auth
 
@@ -212,20 +236,26 @@ after a bounded timeout and a single retry. It never hangs.
 
 Per-repo access rules (only the policy hook exists), an S3 or MinIO snapshot
 store (only the interface exists), a Helm chart, hosting the MCP endpoint
-remotely (agents still run `spannercg serve --mcp` locally), browser login for
-the dashboard, and removing the Spanner and Omni backends (kept so upstream
-changes stay easy to merge).
+remotely (agents still run `spannercg serve --mcp` locally), the status
+dashboard (`status --dashboard`) over the server backend (it reads
+`RegistryStore` and `SpannerStore` directly in `src/portal/collect.ts`, so it
+keeps working for Spanner only), browser login for the dashboard, the
+cross-repo symbol tables, and removing the Spanner and Omni backends (kept so
+upstream changes stay easy to merge).
 
 ## 11. Risks
 
-- **Methods outside `GraphStore`.** Attach mode may use `SpannerStore` methods
-  outside `GraphStore`. This is listed as the first task (§4.2).
+- **Methods outside `GraphStore`.** Checked: attach mode needs only
+  `getFileContents`, `setProjectNameTokens`, `getProjectNameTokens` and
+  `close` beyond `GraphStore`. `BatchingStore`'s other fast paths are
+  duck-typed and fall back (§4.2).
+- **Search ranking depends on project-name tokens** derived from the
+  client's checkout directory. `HttpStore` sends them with every query, and
+  the server sets them on the snapshot's `QueryBuilder` synchronously before
+  dispatching. Node runs one request at a time, so requests cannot interleave.
 - **Whole-file upload cost.** Very large repos make each publish expensive.
   Mitigations: compression, and `If-None-Match` caching. If needed later, the
   fallback is a Postgres graph store behind the same API.
 - **Schema version skew** between the CLI that published a snapshot and the
   server. The server rejects unsupported versions at upload (§5.1), and
   `RepoPool` refuses to open them.
-- **Registry derivation is Spanner-shaped.** `registry-push` may assume a
-  Spanner write path, so the derivation step may need extracting into a pure
-  function before the Postgres port.
