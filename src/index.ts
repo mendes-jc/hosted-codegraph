@@ -661,6 +661,10 @@ export class CodeGraph {
           `your account may not read "${repoId}" on ${client.label} (missing the cg-reader role in Keycloak)`
         );
       }
+      // A token for the wrong audience/issuer is a Keycloak/server setup problem: logging in again can't fix it.
+      if (err instanceof ServerError && err.code === 'unauthorized' && /audience|issuer/i.test(err.message)) {
+        throw new AttachResolutionError('server-misconfigured', `${client.label} rejected the token: ${err.message}`);
+      }
       if (err instanceof ServerError && err.code === 'unauthorized') {
         throw new AttachResolutionError('auth-required', `${client.label} rejected your login (${err.message}) — run \`spannercg login\``);
       }
@@ -2716,6 +2720,16 @@ export class CodeGraph {
    * Explore's hot blocks branch on this to replace their sequential
    * per-node loops with anchored server-side traversals.
    */
+  /**
+   * Start of one tool request. A cg-server graph can be republished between
+   * requests, so its batching layer starts empty each time; Spanner keeps its
+   * row memos and resets only search (see BatchingStore.beginRequest).
+   */
+  beginRequest(): void {
+    if (!this.attachMode || !(this.remoteStore instanceof HttpStore)) return;
+    (this.store as unknown as BatchingStore).beginFreshRequest?.();
+  }
+
   getRemoteGraphOps(): SpannerStore | null {
     // True when serving remotely WITHOUT the mirror. Returns the BATCHING
     // wrapper (it delegates every GQL op) so node/edge reads made by

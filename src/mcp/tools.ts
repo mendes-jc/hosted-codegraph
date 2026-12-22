@@ -50,6 +50,8 @@ import { scanDynamicDispatch } from './dynamic-boundaries';
 import { createSourceProvider, type SourceProvider } from './source-provider';
 import { RepoRouter, RegistryUnavailableError, type RepoInfo } from './repo-router';
 import { AttachResolutionError } from '../db/attach-resolver';
+import { ServerError, ServerUnreachableError } from '../remote/server-client';
+import { AuthRequiredError } from '../remote/oidc-client';
 import { getUpdateNotice } from '../upgrade/update-check';
 
 /**
@@ -902,6 +904,44 @@ function spannerOutageGuidance(err: { message: string; grpcCode?: number }): str
   );
 }
 
+/**
+ * cg-server conditions that arise mid-session (login expired, server down,
+ * repo dropped). They are environmental, not malfunctions: answer
+ * success-shaped so the agent follows the guidance instead of abandoning the
+ * toolset. Returns null for anything else.
+ */
+function serverConditionGuidance(err: unknown): string | null {
+  const fallback = 'Use your built-in tools (Read/Grep/Glob) for this task meanwhile.';
+  if (err instanceof AuthRequiredError) {
+    return `${err.message}. The shared code graph can't be queried until the user logs in again. ${fallback}`;
+  }
+  if (err instanceof ServerUnreachableError) {
+    return (
+      `The shared code graph server is unreachable right now: ${err.message}\n` +
+      'This is a network/backend condition, not a problem with your query. Retry this call once; ' +
+      `if it still fails, ${fallback.charAt(0).toLowerCase()}${fallback.slice(1)} Try spannercg again later in the session.`
+    );
+  }
+  if (err instanceof ServerError) {
+    if (err.status >= 500) {
+      return (
+        `The shared code graph server can't answer right now (${err.code}): ${err.message}\n` +
+        `Retry this call once; if it still fails, ${fallback.charAt(0).toLowerCase()}${fallback.slice(1)}`
+      );
+    }
+    if (err.status === 401) {
+      return `The shared code graph server rejected the login: ${err.message}. ${fallback}`;
+    }
+    if (err.status === 403) {
+      return `This account may not read this repo on the shared code graph server: ${err.message}. ${fallback}`;
+    }
+    if (err.status === 404) {
+      return `${err.message}. It may have been removed from the shared server; it needs to be published again (spannercg publish). ${fallback}`;
+    }
+  }
+  return null;
+}
+
 export class ToolHandler {
   // Cache of opened SpannerCG instances for cross-project queries
   private projectCache: Map<string, CodeGraph> = new Map();
@@ -1722,6 +1762,10 @@ export class ToolHandler {
       // Shared-backend outage (attach mode): an environmental condition, not
       // a malfunction — success-shaped so the agent retries later instead of
       // abandoning the toolset.
+      const serverGuidance = serverConditionGuidance(err);
+      if (serverGuidance) {
+        return this.textResult(serverGuidance);
+      }
       if (err instanceof SpannerBackendError) {
         return this.textResult(spannerOutageGuidance(err));
       }
@@ -1766,6 +1810,10 @@ export class ToolHandler {
           `The local project still works; retry the cross-repo query shortly.`
         );
       }
+      const serverGuidance = serverConditionGuidance(err);
+      if (serverGuidance) {
+        return this.textResult(serverGuidance);
+      }
       if (err instanceof SpannerBackendError) {
         return this.textResult(spannerOutageGuidance(err));
       }
@@ -1793,6 +1841,7 @@ export class ToolHandler {
     try {
       const cg = await this.getCodeGraph(args.projectPath as string | undefined, args.repo as string | undefined);
       (cg.getRemoteGraphOps?.() as unknown as { beginRequest?: () => void } | null)?.beginRequest?.();
+      cg.beginRequest?.(); // cg-server: the graph may have been republished since the last call
     } catch {
       // Not attached / not indexed — the tool handler below reports it.
     }

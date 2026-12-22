@@ -94,12 +94,24 @@ export class ServerClient {
     return `/v1/repos/${encodeURIComponent(repoId)}${suffix}`;
   }
 
+  /** A network failure reaching the identity provider is an outage, named after the issuer. */
+  private async accessToken(): Promise<string> {
+    try {
+      return await this.tokens.getAccessToken();
+    } catch (err) {
+      const e = err as Error;
+      const network = (e instanceof TypeError && /fetch failed/i.test(e.message)) || e?.name === 'TimeoutError' || e?.name === 'AbortError';
+      if (!network) throw err;
+      throw new ServerUnreachableError(`identity provider ${this.p.issuer} is unreachable (${e.message})`);
+    }
+  }
+
   private async request(o: RequestOpts): Promise<Answer> {
     const attempts = o.retry ? 2 : 1;
     let reauthed = false;
     let lastNetworkError: unknown = null;
     for (let i = 0; i < attempts; i++) {
-      const token = await this.tokens.getAccessToken();
+      const token = await this.accessToken();
       let res: Response;
       try {
         res = await this.fetchImpl(`${this.p.url}${o.path}`, {

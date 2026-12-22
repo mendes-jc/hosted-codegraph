@@ -110,6 +110,21 @@ export class BatchingStore implements GraphStore {
   }
 
   /**
+   * Drop EVERY memo. For an inner store whose graph can be replaced between
+   * requests (cg-server serves whichever snapshot was published last), rows
+   * memoized in one request may be stale in the next, so nothing carries over.
+   */
+  beginFreshRequest(): void {
+    this.nodeMemo.clear();
+    this.outMemo.clear();
+    this.incMemo.clear();
+    this.fileMemo.clear();
+    this.contentMemo.clear();
+    this.nameMemo.clear();
+    this.searchMemo.clear();
+  }
+
+  /**
    * Load a CLOSED working subgraph into the request memo in a handful of
    * queries, so every downstream traversal/render read is a memory hit.
    *
