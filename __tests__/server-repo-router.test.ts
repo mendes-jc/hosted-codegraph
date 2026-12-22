@@ -13,7 +13,7 @@ import { LocalDiskSnapshotStore } from '../src/server/snapshot-store';
 import { RepoPool } from '../src/server/repo-pool';
 import { JwtVerifier, roleBasedPolicy } from '../src/server/auth';
 import { ServerClient } from '../src/remote/server-client';
-import type { TokenProvider } from '../src/remote/oidc-client';
+import { AuthRequiredError, type TokenProvider } from '../src/remote/oidc-client';
 import { startOidcFixture, TEST_AUDIENCE, type OidcFixture } from './helpers/oidc-fixture';
 import { packedFixture, FIXTURE_FILES } from './helpers/server-fixture';
 
@@ -120,5 +120,26 @@ describe('RepoRouter.forServer', () => {
     expect(viaServer?.instanceLabel).toBe(url);
     viaServer?.closeAll();
     expect(configuredRepoRouter(base)).toBeNull();
+  });
+
+  it('a repo that resolves but cannot be opened for an attach reason (expired login) tells the agent why, not "try again shortly"', async () => {
+    let calls = 0;
+    const flaky = new ServerClient({ url, issuer: idp.issuer, clientId: 'spannercg-cli' }, {
+      getAccessToken: async () => {
+        if (calls++ === 0) return idp.token({ realm_access: { roles: ['cg-reader'] } }); // the list succeeds
+        throw new AuthRequiredError(url, 'your session expired or was revoked');
+      },
+      invalidate: () => undefined,
+    } as unknown as TokenProvider);
+    const router = RepoRouter.forServer(flaky);
+    const handler = new ToolHandler(null);
+    handler.setRepoRouter(router);
+    try {
+      const out = (await handler.execute('spannercg_explore', { query: 'zeta', repo: 'other' })).content?.[0]?.text ?? '';
+      expect(out).toContain('spannercg login');
+      expect(out).not.toContain('Try again shortly');
+    } finally {
+      handler.closeAll();
+    }
   });
 });

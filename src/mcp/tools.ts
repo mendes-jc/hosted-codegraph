@@ -1312,6 +1312,11 @@ export class ToolHandler {
         // tool with an "internal error". A raw backend outage (SpannerBackendError)
         // rethrows and is handled success-shaped by execute's own catch.
         if (err instanceof SpannerBackendError) throw err;
+        // A precise attach reason (not logged in, missing role, server unreachable):
+        // pass it on instead of the generic lifecycle message.
+        if (err instanceof Error && err.name === 'AttachResolutionError') {
+          throw new RepoGuidanceError(`Can't open "${res.repo.repoId}" on ${this.repoRouter.instanceLabel}: ${err.message}`);
+        }
         throw new RepoGuidanceError(
           `"${res.repo.repoId}" is on instance ${this.repoRouter.instanceLabel} but isn't servable right now — ` +
           `it's likely mid-index or being rebuilt. Try again shortly; spannercg_list_repos shows what's ready.`
