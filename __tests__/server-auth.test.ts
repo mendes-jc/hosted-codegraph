@@ -104,3 +104,41 @@ describe('roleBasedPolicy', () => {
     expect(roleBasedPolicy.canRead(p([]), 'acme/x')).toBe(false);
   });
 });
+
+describe('JwtVerifier review fixes', () => {
+  it('role names that exist on Object.prototype are ignored, not a crash', async () => {
+    const p = await verifier().verify(idp.token({ realm_access: { roles: ['toString', 'constructor', '__proto__', 'hasOwnProperty', 'cg-reader'] } }));
+    expect([...p.roles]).toEqual(['cg-reader']);
+  });
+
+  it('only access tokens (typ "Bearer") are accepted — ID and refresh tokens are rejected', async () => {
+    const e = await authErr(verifier().verify(idp.token({ typ: 'ID' })));
+    expect(e.message).toMatch(/access token/i);
+    await authErr(verifier().verify(idp.token({ typ: 'Refresh' })));
+    await authErr(verifier().verify(idp.token({ typ: undefined })));
+  });
+
+  it('cached keys expire: a key the IdP dropped stops verifying after jwksMaxAgeMs', async () => {
+    const v = verifier({ jwksMaxAgeMs: 50 });
+    const oldTok = idp.token();
+    await v.verify(oldTok);
+    idp.rotate(); // IdP no longer publishes the old key
+    await new Promise((r) => setTimeout(r, 80));
+    await authErr(v.verify(oldTok));
+    await v.verify(idp.token()); // new key works
+  });
+
+  it('IdP outage → AuthUnavailableError (503), with a back-off instead of a fetch per request', async () => {
+    const { AuthUnavailableError } = await import('../src/server/auth');
+    let calls = 0;
+    const deadFetch = (async () => {
+      calls++;
+      throw new TypeError('fetch failed');
+    }) as unknown as typeof fetch;
+    const v = verifier({ fetchImpl: deadFetch });
+    for (let i = 0; i < 5; i++) {
+      await expect(v.verify(idp.token())).rejects.toBeInstanceOf(AuthUnavailableError);
+    }
+    expect(calls).toBe(1);
+  });
+});

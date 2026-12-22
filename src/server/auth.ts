@@ -26,6 +26,15 @@ export class AuthError extends Error {
   }
 }
 
+/** The identity provider (discovery/JWKS) can't be reached — a server-side outage (HTTP 503), not a login problem. */
+export class AuthUnavailableError extends Error {
+  readonly code = 'unavailable';
+  constructor(message: string) {
+    super(message);
+    this.name = 'AuthUnavailableError';
+  }
+}
+
 export interface RepoAccessPolicy {
   canRead(p: Principal, repoId: string): boolean;
   canPublish(p: Principal, repoId: string): boolean;
@@ -46,6 +55,10 @@ const ROLE_IMPLIES: Record<Role, Role[]> = {
 };
 
 const KID_REFETCH_COOLDOWN_MS = 30_000;
+/** Re-read the JWKS at least this often, so keys the IdP revoked stop verifying. */
+const DEFAULT_JWKS_MAX_AGE_MS = 10 * 60_000;
+/** After a failed key load, fail fast for this long instead of fetching per request. */
+const DEFAULT_FAILURE_BACKOFF_MS = 5_000;
 const FETCH_TIMEOUT_MS = 5_000;
 
 interface Jwk {
@@ -74,7 +87,7 @@ function rolesFrom(claims: Record<string, unknown>, audience: string): Set<Role>
   if (Array.isArray(res?.roles)) raw.push(...res!.roles);
   const out = new Set<Role>();
   for (const r of raw) {
-    if (typeof r === 'string' && r in ROLE_IMPLIES) for (const x of ROLE_IMPLIES[r as Role]) out.add(x);
+    if (typeof r === 'string' && Object.hasOwn(ROLE_IMPLIES, r)) for (const x of ROLE_IMPLIES[r as Role]) out.add(x);
   }
   return out;
 }
@@ -84,15 +97,29 @@ export class JwtVerifier {
   private readonly audience: string;
   private readonly fetchImpl: typeof fetch;
   private readonly skewSec: number;
+  private readonly maxAgeMs: number;
+  private readonly backoffMs: number;
   private keys: Map<string, KeyObject> | null = null;
+  private keysLoadedAt = 0;
   private loading: Promise<void> | null = null;
   private lastKidRefetch = 0;
+  private lastFailureAt = 0;
+  private lastFailure = '';
 
-  constructor(opts: { issuer: string; audience: string; fetchImpl?: typeof fetch; clockSkewSec?: number }) {
+  constructor(opts: {
+    issuer: string;
+    audience: string;
+    fetchImpl?: typeof fetch;
+    clockSkewSec?: number;
+    jwksMaxAgeMs?: number;
+    failureBackoffMs?: number;
+  }) {
     this.issuer = opts.issuer.replace(/\/+$/, '');
     this.audience = opts.audience;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.skewSec = opts.clockSkewSec ?? 60;
+    this.maxAgeMs = opts.jwksMaxAgeMs ?? DEFAULT_JWKS_MAX_AGE_MS;
+    this.backoffMs = opts.failureBackoffMs ?? DEFAULT_FAILURE_BACKOFF_MS;
   }
 
   private async getJson(url: string): Promise<Record<string, unknown>> {
@@ -120,6 +147,7 @@ export class JwtVerifier {
           }
         }
         this.keys = keys;
+        this.keysLoadedAt = Date.now();
       })().finally(() => {
         this.loading = null;
       });
@@ -127,19 +155,32 @@ export class JwtVerifier {
     return this.loading;
   }
 
-  private async keyFor(kid: string): Promise<KeyObject> {
-    try {
-      if (!this.keys) await this.loadKeys();
-      let k = this.keys!.get(kid);
-      if (!k && Date.now() - this.lastKidRefetch >= KID_REFETCH_COOLDOWN_MS) {
-        this.lastKidRefetch = Date.now();
-        await this.loadKeys();
-        k = this.keys!.get(kid);
-      }
-      if (k) return k;
-    } catch (err) {
-      throw new AuthError(`cannot fetch signing keys from the identity provider: ${(err as Error).message}`);
+  /** Load keys, honouring the failure back-off. With `keepStale`, a failed refresh keeps the old keys. */
+  private async refresh(keepStale: boolean): Promise<void> {
+    if (Date.now() - this.lastFailureAt < this.backoffMs) {
+      if (keepStale && this.keys) return;
+      throw new AuthUnavailableError(`identity provider unavailable: ${this.lastFailure}`);
     }
+    try {
+      await this.loadKeys();
+    } catch (err) {
+      this.lastFailureAt = Date.now();
+      this.lastFailure = (err as Error).message;
+      if (keepStale && this.keys) return;
+      throw new AuthUnavailableError(`identity provider unavailable: ${this.lastFailure}`);
+    }
+  }
+
+  private async keyFor(kid: string): Promise<KeyObject> {
+    if (!this.keys) await this.refresh(false);
+    else if (Date.now() - this.keysLoadedAt > this.maxAgeMs) await this.refresh(true);
+    let k = this.keys!.get(kid);
+    if (!k && Date.now() - this.lastKidRefetch >= KID_REFETCH_COOLDOWN_MS) {
+      this.lastKidRefetch = Date.now();
+      await this.refresh(true);
+      k = this.keys!.get(kid);
+    }
+    if (k) return k;
     throw new AuthError('token signed with an unknown key');
   }
 
@@ -162,6 +203,7 @@ export class JwtVerifier {
     if (typeof claims.iss !== 'string' || claims.iss.replace(/\/+$/, '') !== this.issuer) {
       throw new AuthError('token issued by an unexpected issuer');
     }
+    if (claims.typ !== 'Bearer') throw new AuthError('not an access token (Keycloak typ must be "Bearer")');
     const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
     if (!aud.includes(this.audience)) {
       throw new AuthError(

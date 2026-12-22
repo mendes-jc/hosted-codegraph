@@ -76,6 +76,7 @@ export async function startOidcFixture(): Promise<OidcFixture> {
       const header = { alg: opts.alg ?? 'RS256', typ: 'JWT', kid: opts.kid ?? key.kid };
       const payload = {
         iss: issuer,
+        typ: 'Bearer',
         aud: TEST_AUDIENCE,
         sub: 'user-1',
         preferred_username: 'alice',
