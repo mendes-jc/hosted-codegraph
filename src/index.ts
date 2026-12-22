@@ -41,7 +41,10 @@ import { SpannerStore } from './db/spanner-store';
 import { type SpannerBackendConfig } from './db/spanner-config';
 import { formatSpannerBackendLabel } from './db/connection-profile';
 import { SpannerBackendError } from './errors';
-import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError } from './db/attach-resolver';
+import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError, attachRepoIdentity } from './db/attach-resolver';
+import { resolveServerProfile } from './remote/server-profile';
+import { createServerClient, ServerError, ServerUnreachableError, type ServerClient } from './remote/server-client';
+import { HttpStore } from './remote/http-store';
 import { pushGraphToSpanner, PushResult, openOrCreateSpannerStore } from './db/spanner-push';
 import { assertScipRunPolicy, ScipGuardError, isScipGuardError } from './db/scip-guard';
 import { tlog } from './ui/timing-log';
@@ -169,6 +172,13 @@ function hasScipInput(p: IndexOptions['scipIndexPath']): p is string | string[] 
  *
  * Provides the primary interface for interacting with the code knowledge graph.
  */
+/** What attach mode reads through: a SpannerStore or a cg-server HttpStore. */
+export type RemoteAttachStore = GraphStore & {
+  setProjectNameTokens(t: Set<string>): void;
+  getProjectNameTokens(): Set<string>;
+  close(): Promise<void>;
+};
+
 export class CodeGraph {
   private db: DatabaseConnection;
   private queries: QueryBuilder;
@@ -195,6 +205,8 @@ export class CodeGraph {
    */
   private readonly attachMode: boolean;
   private spannerStore: SpannerStore | null = null;
+  /** Attach mode only: the remote store serving reads (SpannerStore or a cg-server HttpStore). */
+  private remoteStore: RemoteAttachStore | null = null;
   /** Attach mode only: whether the §7 memory mirror is serving reads. */
   private mirrorEngaged = false;
   /** Whether the most recent `indexAll()`/`sync()` on this instance supplied a `--scip` artifact. */
@@ -213,7 +225,7 @@ export class CodeGraph {
     db: DatabaseConnection,
     queries: QueryBuilder,
     projectRoot: string,
-    attach?: { store: SpannerStore }
+    attach?: { store: RemoteAttachStore }
   ) {
     this.attachMode = !!attach;
     this.db = db;
@@ -223,7 +235,9 @@ export class CodeGraph {
       path.join(getCodeGraphDir(projectRoot), 'spannercg.lock')
     );
     if (attach) {
-      this.spannerStore = attach.store;
+      this.remoteStore = attach.store;
+      // Spanner-only write paths keep using spannerStore; a cg-server store is read-only.
+      this.spannerStore = attach.store instanceof SpannerStore ? attach.store : null;
       this.wireAttachedLayers(attach.store);
     } else {
       this.wireLayers();
@@ -247,7 +261,7 @@ export class CodeGraph {
 
   /** Attach-mode wiring: reads flow through the SpannerStore; every
    *  local-index collaborator is a throwing stub. */
-  private wireAttachedLayers(store: SpannerStore): void {
+  private wireAttachedLayers(store: RemoteAttachStore): void {
     try {
       store.setProjectNameTokens(deriveProjectNameTokens(this.projectRoot));
     } catch {
@@ -485,6 +499,8 @@ export class CodeGraph {
     // git origin) resolves its database through the shared registry, using
     // coordinates from env or the machine config — see attach-resolver.ts.
     if (!isInitialized(resolvedRoot)) {
+      const viaServer = await CodeGraph.tryOpenServerAttach(resolvedRoot);
+      if (viaServer) return viaServer;
       const res = await resolveAttachBackend(resolvedRoot);
       if (res.ok) return CodeGraph.openAttachedFromConfig(res.cfg, resolvedRoot);
       if (res.reason === 'no-identity' || res.reason === 'no-coords') {
@@ -519,6 +535,8 @@ export class CodeGraph {
    */
   static async openAttached(projectRoot: string): Promise<CodeGraph> {
     const resolvedRoot = path.resolve(projectRoot);
+    const viaServer = await CodeGraph.tryOpenServerAttach(resolvedRoot);
+    if (viaServer) return viaServer;
     const res = await resolveAttachBackend(resolvedRoot);
     if (!res.ok) {
       if (res.reason === 'no-identity' || res.reason === 'no-coords') {
@@ -581,6 +599,58 @@ export class CodeGraph {
   }
 
   /**
+   * When this machine (or CI env) names a cg-server and the checkout names its repo,
+   * attach to the server; otherwise null so the caller falls through to Spanner/local.
+   */
+  private static async tryOpenServerAttach(resolvedRoot: string): Promise<CodeGraph | null> {
+    const profile = resolveServerProfile();
+    if (!profile) return null;
+    const repoId = attachRepoIdentity(resolvedRoot);
+    if (!repoId) return null;
+    return CodeGraph.openAttachedToServer(createServerClient(profile), repoId, resolvedRoot);
+  }
+
+  /**
+   * Attach read-only to a repo's current snapshot on a self-hosted cg-server.
+   * `displayRoot` is only a label for path relativization and search ranking; bodies
+   * come from the snapshot's stored file contents, so no checkout is needed.
+   */
+  static async openAttachedToServer(client: ServerClient, repoId: string, displayRoot: string): Promise<CodeGraph> {
+    const resolvedRoot = path.resolve(displayRoot);
+    // Probe: existence + reachability + auth in one small request. (SQLite graphs do not
+    // store a 'schema_version' metadata key; the server validated the schema at publish.)
+    let row;
+    try {
+      row = await client.getRepo(repoId);
+    } catch (err) {
+      if (err instanceof ServerUnreachableError) throw new AttachResolutionError('registry-unreachable', err.message);
+      if (err instanceof ServerError && err.code === 'forbidden') {
+        throw new Error(`your account may not read "${repoId}" on ${client.label} (missing the cg-reader role)`);
+      }
+      throw err;
+    }
+    if (!row) {
+      throw new AttachResolutionError(
+        'repo-not-registered',
+        `repo "${repoId}" has no published graph on ${client.label} — publish it from CI (spannercg publish)`
+      );
+    }
+    const store = new HttpStore(client, repoId);
+    const instance = new CodeGraph(
+      CodeGraph.attachStub<DatabaseConnection>('the local database'),
+      CodeGraph.attachStub<QueryBuilder>('local queries'),
+      resolvedRoot,
+      { store }
+    );
+    // Same request batching as Spanner attach: the traversal/render call sites coalesce.
+    instance.store = BatchingStore.forRequest(store);
+    instance.graphManager = new GraphQueryManager(instance.store);
+    instance.traverser = new GraphTraverser(instance.store);
+    instance.contextBuilder = createContextBuilder(resolvedRoot, instance.store, instance.traverser);
+    return instance;
+  }
+
+  /**
    * Check if a directory has been initialized as a SpannerCG project
    */
   static isInitialized(projectRoot: string): boolean {
@@ -591,6 +661,10 @@ export class CodeGraph {
    * Close the SpannerCG instance and release resources
    */
   close(): void {
+    if (this.remoteStore && this.remoteStore !== this.spannerStore) {
+      void this.remoteStore.close().catch(() => undefined);
+    }
+    this.remoteStore = null;
     void this.spannerStore?.close().catch(() => undefined);
     this.spannerStore = null;
     if (this.attachMode) {
@@ -1879,7 +1953,7 @@ export class CodeGraph {
    */
   getProjectNameTokens(): Set<string> {
     return this.attachMode
-      ? this.spannerStore!.getProjectNameTokens()
+      ? this.remoteStore!.getProjectNameTokens()
       : this.queries.getProjectNameTokens();
   }
 
@@ -2609,7 +2683,8 @@ export class CodeGraph {
     // True when serving remotely WITHOUT the mirror. Returns the BATCHING
     // wrapper (it delegates every GQL op) so node/edge reads made by
     // GQL-driven code paths still hit the request memo instead of the wire.
-    if (!this.attachMode || this.mirrorEngaged) return null;
+    // GQL ops exist only on Spanner; a cg-server store takes the generic path.
+    if (!this.attachMode || this.mirrorEngaged || !(this.remoteStore instanceof SpannerStore)) return null;
     return this.store as unknown as SpannerStore;
   }
 

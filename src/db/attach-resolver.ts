@@ -30,6 +30,7 @@
  * the shared instance") instead of a generic error.
  */
 
+import { resolveServerProfile } from '../remote/server-profile';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -169,6 +170,11 @@ export function resolveRegistryCoords(env: NodeJS.ProcessEnv = process.env): Reg
  */
 export function hasAttachIdentity(projectRoot: string, env: NodeJS.ProcessEnv = process.env): boolean {
   if (readCommittedRepoId(projectRoot) === null) return false;
+  try {
+    if (resolveServerProfile(env) !== null) return true;
+  } catch {
+    /* half-configured server env: fall through to the Spanner registry */
+  }
   try {
     return resolveRegistryCoords(env) !== null;
   } catch {

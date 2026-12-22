@@ -35,7 +35,7 @@ export class HttpStore {
     throw new Error(`the graph for ${this.repoId} on ${this.client.label} is read-only; publish a new snapshot instead`);
   }
 
-  close(): void {
+  async close(): Promise<void> {
     /* stateless: nothing to release */
   }
 }
