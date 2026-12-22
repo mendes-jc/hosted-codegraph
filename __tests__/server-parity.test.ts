@@ -111,16 +111,22 @@ describe('local vs cg-server parity', () => {
     for (const query of ['how does main compute its result', 'middle', 'midle']) {
       const want = text(await lh.execute('spannercg_explore', { query }));
       const got = text(await rh.execute('spannercg_explore', { query }));
-      expect(want.length, query).toBeGreaterThan(0);
+      expect(want, query).toContain('middle'); // a real answer, not an empty-result message
       expect(got, query).toBe(want);
     }
   });
 
   it('getCallers, getCallees and getImpactRadius are deep-equal for the middle of the chain', async () => {
     const middle = (await local.searchNodes('middle', { limit: 5 })).find((r) => r.node.name === 'middle')!.node;
-    expect(await remote.getCallers(middle.id)).toEqual(await local.getCallers(middle.id));
-    expect(await remote.getCallees(middle.id)).toEqual(await local.getCallees(middle.id));
-    expect(await remote.getImpactRadius(middle.id)).toEqual(await local.getImpactRadius(middle.id));
+    const callers = await local.getCallers(middle.id);
+    const callees = await local.getCallees(middle.id);
+    const impact = await local.getImpactRadius(middle.id);
+    expect(callers.map((c) => c.node.name)).toContain('main');
+    expect(callees.map((c) => c.node.name)).toContain('helper');
+    expect(impact.nodes.size).toBeGreaterThan(1);
+    expect(await remote.getCallers(middle.id)).toEqual(callers);
+    expect(await remote.getCallees(middle.id)).toEqual(callees);
+    expect(await remote.getImpactRadius(middle.id)).toEqual(impact);
   });
 
   it('hasAttachIdentity is true for a committed repoId when a server is configured', () => {

@@ -204,9 +204,12 @@ export type AttachResolution =
  * phone book) — the MCP layer maps this to success-shaped guidance, never
  * `isError` (the abandonment doctrine); the CLI prints the detail as-is.
  */
+/** Failure reasons that only the cg-server attach path produces. */
+export type ServerAttachFailure = 'auth-required' | 'forbidden' | 'server-misconfigured';
+
 export class AttachResolutionError extends Error {
   constructor(
-    public readonly reason: Extract<AttachResolution, { ok: false }>['reason'],
+    public readonly reason: Extract<AttachResolution, { ok: false }>['reason'] | ServerAttachFailure,
     detail: string,
   ) {
     super(detail);

@@ -41,7 +41,8 @@ import { SpannerStore } from './db/spanner-store';
 import { type SpannerBackendConfig } from './db/spanner-config';
 import { formatSpannerBackendLabel } from './db/connection-profile';
 import { SpannerBackendError } from './errors';
-import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError, attachRepoIdentity } from './db/attach-resolver';
+import { resolveAttachBackend, resolveWriterTarget, resolveWriterTargetSync, resolveRegistryTarget, AttachResolutionError, attachRepoIdentity, resolveRegistryCoords } from './db/attach-resolver';
+import { AuthRequiredError } from './remote/oidc-client';
 import { resolveServerProfile } from './remote/server-profile';
 import { createServerClient, ServerError, ServerUnreachableError, type ServerClient } from './remote/server-client';
 import { HttpStore } from './remote/http-store';
@@ -603,7 +604,20 @@ export class CodeGraph {
    * attach to the server; otherwise null so the caller falls through to Spanner/local.
    */
   private static async tryOpenServerAttach(resolvedRoot: string): Promise<CodeGraph | null> {
-    const profile = resolveServerProfile();
+    let profile;
+    try {
+      profile = resolveServerProfile();
+    } catch (err) {
+      // A half-configured server env never breaks a working Spanner setup.
+      let spannerCoords = null;
+      try {
+        spannerCoords = resolveRegistryCoords();
+      } catch {
+        spannerCoords = null;
+      }
+      if (spannerCoords) return null;
+      throw new AttachResolutionError('server-misconfigured', (err as Error).message);
+    }
     if (!profile) return null;
     const repoId = attachRepoIdentity(resolvedRoot);
     if (!repoId) return null;
@@ -623,9 +637,17 @@ export class CodeGraph {
     try {
       row = await client.getRepo(repoId);
     } catch (err) {
+      // Typed so the MCP engine passes the message to the agent instead of generic guidance.
       if (err instanceof ServerUnreachableError) throw new AttachResolutionError('registry-unreachable', err.message);
+      if (err instanceof AuthRequiredError) throw new AttachResolutionError('auth-required', err.message);
       if (err instanceof ServerError && err.code === 'forbidden') {
-        throw new Error(`your account may not read "${repoId}" on ${client.label} (missing the cg-reader role)`);
+        throw new AttachResolutionError(
+          'forbidden',
+          `your account may not read "${repoId}" on ${client.label} (missing the cg-reader role in Keycloak)`
+        );
+      }
+      if (err instanceof ServerError && err.code === 'unauthorized') {
+        throw new AttachResolutionError('auth-required', `${client.label} rejected your login (${err.message}) — run \`spannercg login\``);
       }
       throw err;
     }
