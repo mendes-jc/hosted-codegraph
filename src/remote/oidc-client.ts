@@ -49,10 +49,21 @@ function writeCreds(env: NodeJS.ProcessEnv, creds: Record<string, unknown>): voi
   fs.renameSync(tmp, p);
 }
 
-function storeRefreshToken(env: NodeJS.ProcessEnv, p: ServerProfile, rt: string | null): void {
+function storedRefreshToken(env: NodeJS.ProcessEnv, p: ServerProfile): string | undefined {
+  return readCreds(env)[credKey(p)]?.refresh_token;
+}
+
+function storeRefreshToken(env: NodeJS.ProcessEnv, p: ServerProfile, rt: string): void {
   const creds = readCreds(env);
-  if (rt) creds[credKey(p)] = { refresh_token: rt };
-  else delete creds[credKey(p)];
+  creds[credKey(p)] = { refresh_token: rt };
+  writeCreds(env, creds);
+}
+
+/** Remove the stored refresh token only if it is still `expected` (another process may have replaced it). */
+function forgetRefreshToken(env: NodeJS.ProcessEnv, p: ServerProfile, expected: string): void {
+  const creds = readCreds(env);
+  if (creds[credKey(p)]?.refresh_token !== expected) return;
+  delete creds[credKey(p)];
   writeCreds(env, creds);
 }
 
@@ -101,10 +112,19 @@ export class TokenProvider {
   private inFlight: Promise<string> | null = null;
   private readonly env: NodeJS.ProcessEnv;
   private readonly fetchImpl: typeof fetch;
+  private readonly raceGraceMs: number;
 
-  constructor(private readonly p: ServerProfile, opts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv } = {}) {
+  /**
+   * @param opts.raceGraceMs after a rejected refresh token, how long to wait for another
+   *   process (CLI vs MCP server) that may be rotating the same token to store its successor.
+   */
+  constructor(
+    private readonly p: ServerProfile,
+    opts: { fetchImpl?: typeof fetch; env?: NodeJS.ProcessEnv; raceGraceMs?: number } = {}
+  ) {
     this.env = opts.env ?? process.env;
     this.fetchImpl = opts.fetchImpl ?? fetch;
+    this.raceGraceMs = opts.raceGraceMs ?? 1000;
   }
 
   async getAccessToken(): Promise<string> {
@@ -124,26 +144,61 @@ export class TokenProvider {
 
   private async fetchToken(): Promise<string> {
     const ep = await discover(this.p, this.fetchImpl);
-    let form: Record<string, string>;
+    let body: TokenResponse;
     if (this.p.clientSecret) {
-      form = { grant_type: 'client_credentials', client_id: this.p.clientId, client_secret: this.p.clientSecret };
+      body = await this.grant(ep, { grant_type: 'client_credentials', client_id: this.p.clientId, client_secret: this.p.clientSecret });
     } else {
-      const rt = readCreds(this.env)[credKey(this.p)]?.refresh_token;
-      if (!rt) throw new AuthRequiredError(this.p.url);
-      form = { grant_type: 'refresh_token', client_id: this.p.clientId, refresh_token: rt };
-    }
-    const { status, body } = await postForm(ep.token, form, this.fetchImpl);
-    if (status !== 200 || !body.access_token) {
-      if (!this.p.clientSecret && (body.error === 'invalid_grant' || body.error === 'invalid_client' || body.error === 'unauthorized_client')) {
-        storeRefreshToken(this.env, this.p, null);
-        throw new AuthRequiredError(this.p.url, 'your session expired or was revoked');
-      }
-      throw new Error(`token request to ${this.p.issuer} failed: ${body.error ?? `HTTP ${status}`}`);
+      body = await this.refresh(ep);
     }
     if (!this.p.clientSecret && body.refresh_token) storeRefreshToken(this.env, this.p, body.refresh_token);
     const ttl = typeof body.expires_in === 'number' && body.expires_in > 0 ? body.expires_in : 60;
-    this.cached = { token: body.access_token, expiresAt: Date.now() + ttl * 1000 };
-    return body.access_token;
+    const token = body.access_token!; // grant() only returns bodies with an access token
+    this.cached = { token, expiresAt: Date.now() + ttl * 1000 };
+    return token;
+  }
+
+  /** One token request; throws on any non-success. */
+  private async grant(ep: Endpoints, form: Record<string, string>): Promise<TokenResponse> {
+    const { status, body } = await postForm(ep.token, form, this.fetchImpl);
+    if (status === 200 && body.access_token) return body;
+    if (body.error === 'invalid_client' || body.error === 'unauthorized_client') {
+      throw new Error(
+        `the identity provider at ${this.p.issuer} rejected client "${this.p.clientId}" (${body.error}) — ` +
+          `check the client id/secret and that the client is allowed this grant`
+      );
+    }
+    throw Object.assign(new Error(`token request to ${this.p.issuer} failed: ${body.error ?? `HTTP ${status}`}`), {
+      oauthError: body.error,
+    });
+  }
+
+  /**
+   * Refresh with the stored token. A rotating refresh token can be spent by another
+   * process (CLI and MCP server share credentials.json) between our read and our
+   * request: on invalid_grant, wait for that process to store the successor and
+   * retry with it once; only a token nobody replaced is removed.
+   */
+  private async refresh(ep: Endpoints): Promise<TokenResponse> {
+    let sent = storedRefreshToken(this.env, this.p);
+    if (!sent) throw new AuthRequiredError(this.p.url);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.grant(ep, { grant_type: 'refresh_token', client_id: this.p.clientId, refresh_token: sent });
+      } catch (err) {
+        if ((err as { oauthError?: string }).oauthError !== 'invalid_grant') throw err;
+        let now = storedRefreshToken(this.env, this.p);
+        if (now === sent && attempt === 0) {
+          await new Promise((r) => setTimeout(r, this.raceGraceMs));
+          now = storedRefreshToken(this.env, this.p);
+        }
+        if (now && now !== sent && attempt === 0) {
+          sent = now;
+          continue;
+        }
+        forgetRefreshToken(this.env, this.p, sent);
+        throw new AuthRequiredError(this.p.url, 'your session expired or was revoked');
+      }
+    }
   }
 }
 

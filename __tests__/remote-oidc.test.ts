@@ -131,12 +131,69 @@ describe('TokenProvider / deviceLogin', () => {
     fs.mkdirSync(path.dirname(credentialsPath(env)), { recursive: true });
     fs.writeFileSync(credentialsPath(env), JSON.stringify({ [`${idp.issuer} spannercg-cli`]: { refresh_token: 'rt-secret-value-123' } }), { mode: 0o600 });
     idp.setHandler('/openid-connect/token', (_b, res) => json(res, 400, { error: 'invalid_grant', error_description: 'Token is not active' }));
-    const tp = new TokenProvider(profile(), { env });
+    const tp = new TokenProvider(profile(), { env, raceGraceMs: 10 });
     const err = await tp.getAccessToken().catch((e) => e);
     expect(err).toBeInstanceOf(AuthRequiredError);
     expect(err.message).toContain('spannercg login');
     expect(err.message).toContain('https://cg.example');
     expect(err.message).not.toContain('rt-secret-value-123');
+  });
+
+  it('two processes refreshing a rotating refresh token at once: neither loses the login', async () => {
+    fs.mkdirSync(path.dirname(credentialsPath(env)), { recursive: true });
+    fs.writeFileSync(credentialsPath(env), JSON.stringify({ [`${idp.issuer} spannercg-cli`]: { refresh_token: 'rt-1' } }), { mode: 0o600 });
+    // Keycloak "Revoke Refresh Token": each refresh token works exactly once.
+    const valid = new Set(['rt-1']);
+    let n = 1;
+    idp.setHandler('/openid-connect/token', (body, res) => {
+      const rt = body.get('refresh_token')!;
+      if (!valid.delete(rt)) return json(res, 400, { error: 'invalid_grant', error_description: 'Maximum allowed refresh token reuse exceeded' });
+      const next = `rt-${++n}`;
+      valid.add(next);
+      setTimeout(() => json(res, 200, { access_token: `at-${n}`, refresh_token: next, expires_in: 300 }), 60); // winner is slow to answer
+    });
+    const a = new TokenProvider(profile(), { env, raceGraceMs: 300 });
+    const b = new TokenProvider(profile(), { env, raceGraceMs: 300 });
+    const [ta, tb] = await Promise.all([a.getAccessToken(), b.getAccessToken()]);
+    expect(ta).toMatch(/^at-/);
+    expect(tb).toMatch(/^at-/);
+    const stored = JSON.parse(fs.readFileSync(credentialsPath(env), 'utf8'))[`${idp.issuer} spannercg-cli`].refresh_token;
+    expect(valid.has(stored)).toBe(true); // the file holds a refresh token that still works
+  });
+
+  it('invalid_grant clears only the token that was sent; a newer one written meanwhile is kept', async () => {
+    fs.mkdirSync(path.dirname(credentialsPath(env)), { recursive: true });
+    const key = `${idp.issuer} spannercg-cli`;
+    fs.writeFileSync(credentialsPath(env), JSON.stringify({ [key]: { refresh_token: 'rt-old' } }), { mode: 0o600 });
+    idp.setHandler('/openid-connect/token', (body, res) => {
+      if (body.get('refresh_token') === 'rt-old') {
+        // another process logs in again while this refresh is in flight
+        fs.writeFileSync(credentialsPath(env), JSON.stringify({ [key]: { refresh_token: 'rt-fresh' } }), { mode: 0o600 });
+        return json(res, 400, { error: 'invalid_grant' });
+      }
+      json(res, 200, { access_token: 'at-fresh', refresh_token: 'rt-fresh-2', expires_in: 300 });
+    });
+    const tp = new TokenProvider(profile(), { env, raceGraceMs: 10 });
+    expect(await tp.getAccessToken()).toBe('at-fresh');
+  });
+
+  it('invalid_grant with an unchanged stored token removes it', async () => {
+    fs.mkdirSync(path.dirname(credentialsPath(env)), { recursive: true });
+    fs.writeFileSync(credentialsPath(env), JSON.stringify({ [`${idp.issuer} spannercg-cli`]: { refresh_token: 'rt-dead' } }), { mode: 0o600 });
+    idp.setHandler('/openid-connect/token', (_b, res) => json(res, 400, { error: 'invalid_grant' }));
+    const err = await new TokenProvider(profile(), { env, raceGraceMs: 10 }).getAccessToken().catch((e) => e);
+    expect(err).toBeInstanceOf(AuthRequiredError);
+    expect(fs.readFileSync(credentialsPath(env), 'utf8')).not.toContain('rt-dead');
+  });
+
+  it('unauthorized_client is a configuration error: the login is kept and the message names the client', async () => {
+    fs.mkdirSync(path.dirname(credentialsPath(env)), { recursive: true });
+    fs.writeFileSync(credentialsPath(env), JSON.stringify({ [`${idp.issuer} spannercg-cli`]: { refresh_token: 'rt-keep' } }), { mode: 0o600 });
+    idp.setHandler('/openid-connect/token', (_b, res) => json(res, 400, { error: 'unauthorized_client' }));
+    const err = await new TokenProvider(profile(), { env, raceGraceMs: 10 }).getAccessToken().catch((e) => e);
+    expect(err).not.toBeInstanceOf(AuthRequiredError);
+    expect(err.message).toContain('spannercg-cli');
+    expect(fs.readFileSync(credentialsPath(env), 'utf8')).toContain('rt-keep');
   });
 
   it('no stored login → AuthRequiredError', async () => {
