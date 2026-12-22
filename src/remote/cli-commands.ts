@@ -15,6 +15,9 @@ import { getCodeGraphDir } from '../directory';
 import { getDatabasePath } from '../db';
 import { FileLock } from '../utils';
 import { packSnapshot, unpackSnapshot, readServerVersion, writeServerVersion } from './snapshot-pack';
+import { createDatabase } from '../db/sqlite-adapter';
+import { readVerifiedSource } from '../db/spanner-push';
+import type { FileRecord } from '../types';
 import { ServerError, type ServerClient } from './server-client';
 import { writeServerProfile, type ServerProfile } from './server-profile';
 import { deviceLogin } from './oidc-client';
@@ -76,17 +79,46 @@ export async function runPull(
   const lock = new FileLock(path.join(dir, 'spannercg.lock'));
   lock.acquire();
   const gz = path.join(dir, `server-snapshot.${randomUUID()}.gz`);
+  const staging = `${dbPath}.pulled-${randomUUID()}`;
   try {
     const res = await client.downloadSnapshot(repoId, gz, hasLocal && marker ? marker : undefined);
     if (res === 'not-modified') return 'not-modified';
+    // Everything that can fail happens on the staging copy; the live index (and its WAL)
+    // is only touched in the final delete + rename.
+    await unpackSnapshot(gz, staging);
+    restampFromCheckout(projectRoot, staging);
     // A stale WAL from the old index must not be replayed onto the new file.
     for (const side of ['-wal', '-shm', '-journal']) fs.rmSync(dbPath + side, { force: true });
-    await unpackSnapshot(gz, dbPath);
+    fs.renameSync(staging, dbPath);
     writeServerVersion(projectRoot, res.version);
     return 'updated';
   } finally {
     fs.rmSync(gz, { force: true });
+    fs.rmSync(staging, { force: true });
     lock.release();
+  }
+}
+
+/**
+ * The pulled graph carries the publisher's file sizes/mtimes, so every sync would read
+ * and hash every file (and never update the stats when the content matches). Re-stamp
+ * each file whose content in THIS checkout matches the graph's hash; anything else keeps
+ * the publisher's stats and is re-checked by the next sync as usual.
+ */
+function restampFromCheckout(projectRoot: string, dbFile: string): void {
+  const { db } = createDatabase(dbFile);
+  try {
+    const rows = db.prepare('SELECT path, content_hash AS contentHash FROM files').all() as Array<Pick<FileRecord, 'path' | 'contentHash'>>;
+    const update = db.prepare('UPDATE files SET size = ?, modified_at = ? WHERE path = ?');
+    db.transaction(() => {
+      for (const r of rows) {
+        if (readVerifiedSource(projectRoot, r as FileRecord) === null) continue;
+        const st = fs.statSync(path.join(projectRoot, r.path));
+        update.run(st.size, Math.floor(st.mtimeMs), r.path);
+      }
+    })();
+  } finally {
+    db.close();
   }
 }
 

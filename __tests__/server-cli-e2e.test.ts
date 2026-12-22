@@ -15,7 +15,9 @@ import { JwtVerifier, roleBasedPolicy } from '../src/server/auth';
 import { ServerClient } from '../src/remote/server-client';
 import type { TokenProvider } from '../src/remote/oidc-client';
 import { runPublish, runPull } from '../src/remote/cli-commands';
-import { readServerVersion } from '../src/remote/snapshot-pack';
+import { readServerVersion, writeServerVersion } from '../src/remote/snapshot-pack';
+import { getDatabasePath } from '../src/db';
+import { createDatabase } from '../src/db/sqlite-adapter';
 import { startOidcFixture, TEST_AUDIENCE, type OidcFixture } from './helpers/oidc-fixture';
 import { FIXTURE_FILES } from './helpers/server-fixture';
 
@@ -121,5 +123,66 @@ describe('spannercg publish / pull', () => {
     const e = checkout('clone-e', false);
     await indexed(e);
     await expect(runPublish(e, { includeSource: true }, client)).rejects.toThrow(/commit a repoId in spannercg\.json/);
+  });
+
+  it('after a pull, file stats are re-stamped from this checkout so the next sync skips unchanged files without reading them', async () => {
+    const src = checkout('restamp-src');
+    fs.writeFileSync(path.join(src, 'spannercg.json'), JSON.stringify({ repoId: 'acme/restamp' }));
+    await indexed(src);
+    await runPublish(src, { includeSource: false }, client);
+    await new Promise((r) => setTimeout(r, 20)); // distinct mtimes in the second checkout
+    const dst = checkout('restamp-dst');
+    fs.writeFileSync(path.join(dst, 'spannercg.json'), JSON.stringify({ repoId: 'acme/restamp' }));
+    expect(await runPull(dst, { force: false }, client)).toBe('updated');
+    const { db } = createDatabase(getDatabasePath(dst), { readOnly: true });
+    try {
+      const rows = db.prepare('SELECT path, size, modified_at AS modifiedAt FROM files').all() as Array<{ path: string; size: number; modifiedAt: number }>;
+      expect(rows.length).toBeGreaterThan(0);
+      for (const r of rows) {
+        const st = fs.statSync(path.join(dst, r.path));
+        expect(Math.floor(r.modifiedAt), r.path).toBe(Math.floor(st.mtimeMs));
+        expect(r.size, r.path).toBe(st.size);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('a pull that fails mid-way leaves the existing index and its WAL untouched', async () => {
+    const f = checkout('clone-f');
+    await indexed(f);
+    writeServerVersion(f, '00000000-0000-0000-0000-000000000000');
+    const wal = getDatabasePath(f) + '-wal';
+    fs.writeFileSync(wal, 'sentinel-wal');
+    const broken = {
+      label: 'broken',
+      downloadSnapshot: async (_repo: string, dest: string) => {
+        fs.writeFileSync(dest, 'this is not gzip');
+        return { version: '11111111-1111-1111-1111-111111111111' };
+      },
+    } as unknown as ServerClient;
+    await expect(runPull(f, { force: false }, broken)).rejects.toThrow();
+    expect(fs.readFileSync(wal, 'utf8')).toBe('sentinel-wal');
+    expect(readServerVersion(f)).toBe('00000000-0000-0000-0000-000000000000');
+  });
+
+  it('a CodeGraph that was open during a pull syncs against the pulled index, not the replaced file', async () => {
+    const x = checkout('clone-x');
+    fs.writeFileSync(path.join(x, 'spannercg.json'), JSON.stringify({ repoId: 'acme/stale' }));
+    fs.writeFileSync(path.join(x, 'e.ts'), 'export function onlyInX(): number { return 5; }\n');
+    await indexed(x);
+    await runPublish(x, { includeSource: false }, client);
+
+    const y = checkout('clone-y');
+    fs.writeFileSync(path.join(y, 'spannercg.json'), JSON.stringify({ repoId: 'acme/stale' }));
+    await indexed(y);
+    const cg = await CodeGraph.open(y); // e.g. a running MCP server's watcher
+    try {
+      expect(await runPull(y, { force: true }, client)).toBe('updated');
+      const r = await cg.sync();
+      expect(r.filesRemoved).toBe(1); // e.ts came with the pull and is not in this checkout
+    } finally {
+      cg.close();
+    }
   });
 });

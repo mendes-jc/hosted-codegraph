@@ -320,6 +320,21 @@ export class CodeGraph {
    * POSIX-only in practice: `isReplacedOnDisk` never fires on Windows (an open
    * file can't be unlinked there, and st_ino is unreliable).
    */
+  /**
+   * Take the cross-process write lock, then make sure we write to the CURRENT
+   * index file: `spannercg pull` (or another process) may have atomically
+   * replaced it while this instance held the old one open.
+   */
+  private acquireWriteLock(): void {
+    this.fileLock.acquire();
+    try {
+      this.reopenIfReplaced();
+    } catch (err) {
+      this.fileLock.release();
+      throw err;
+    }
+  }
+
   reopenIfReplaced(): boolean {
     if (this.attachMode) return false; // no local file to be replaced
     if (!this.db.isReplacedOnDisk()) return false;
@@ -743,7 +758,7 @@ export class CodeGraph {
         validateScipInputs(options.scipIndexPath);
       }
       try {
-        this.fileLock.acquire();
+        this.acquireWriteLock();
       } catch {
         return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
       }
@@ -1056,7 +1071,7 @@ export class CodeGraph {
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
     return this.indexMutex.withLock(async () => {
       try {
-        this.fileLock.acquire();
+        this.acquireWriteLock();
       } catch {
         return { success: false, filesIndexed: 0, filesSkipped: 0, filesErrored: 0, nodesCreated: 0, edgesCreated: 0, errors: [{ message: 'Could not acquire file lock - another process may be indexing', severity: 'error' as const }], durationMs: 0 };
       }
@@ -1086,7 +1101,7 @@ export class CodeGraph {
         validateScipInputs(options.scipIndexPath);
       }
       try {
-        this.fileLock.acquire();
+        this.acquireWriteLock();
       } catch {
         return { filesChecked: 0, filesAdded: 0, filesModified: 0, filesRemoved: 0, nodesUpdated: 0, durationMs: 0 };
       }
@@ -1935,7 +1950,7 @@ export class CodeGraph {
     if (this.queries.getNodeAndEdgeCount().nodes === 0) return false;
     return this.indexMutex.withLock(async () => {
       try {
-        this.fileLock.acquire();
+        this.acquireWriteLock();
       } catch {
         return false; // an index/sync is running — it backfills the vocab itself
       }
