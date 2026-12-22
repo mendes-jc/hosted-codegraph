@@ -10,7 +10,8 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
-    "spannercg": "./dist/bin/codegraph.js"
+    "spannercg": "./dist/bin/codegraph.js",
+    "spannercg-server": "./dist/server/main.js"
   },
   "files": [
     "dist",
@@ -26,7 +27,7 @@
   ],
   "scripts": {
     "prepublishOnly": "npm run build",
-    "build": "tsc && npm run copy-assets && node -e \"require('fs').chmodSync('dist/bin/codegraph.js', 0o755)\"",
+    "build": "tsc && npm run copy-assets && node -e \"require('fs').chmodSync('dist/bin/codegraph.js', 0o755);require('fs').chmodSync('dist/server/main.js', 0o755)\"",
     "preuninstall": "node dist/bin/uninstall.js",
     "copy-assets": "node -e \"const fs=require('fs');fs.mkdirSync('dist/db',{recursive:true});fs.copyFileSync('src/db/schema.sql','dist/db/schema.sql');fs.copyFileSync('src/db/schema.spanner.sql','dist/db/schema.spanner.sql');fs.mkdirSync('dist/server',{recursive:true});fs.copyFileSync('src/server/schema.server.sql','dist/server/schema.server.sql');fs.mkdirSync('dist/registry',{recursive:true});fs.copyFileSync('src/registry/schema.registry.sql','dist/registry/schema.registry.sql');fs.mkdirSync('terraform/modules/spannercg/schemas',{recursive:true});fs.copyFileSync('src/db/schema.spanner.sql','terraform/modules/spannercg/schemas/schema.spanner.sql');fs.copyFileSync('src/registry/schema.registry.sql','terraform/modules/spannercg/schemas/schema.registry.sql');fs.mkdirSync('dist/extraction/wasm',{recursive:true});fs.readdirSync('src/extraction/wasm').filter(f=>f.endsWith('.wasm')).forEach(f=>fs.copyFileSync('src/extraction/wasm/'+f,'dist/extraction/wasm/'+f))\"",
     "dev": "tsc --watch",

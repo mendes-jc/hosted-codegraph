@@ -1,0 +1,67 @@
+{
+  "realm": "spannercg",
+  "enabled": true,
+  "roles": {
+    "realm": [
+      { "name": "cg-reader", "description": "Query published code graphs" },
+      { "name": "cg-publisher", "description": "Publish and download snapshots (CI)", "composite": true, "composites": { "realm": ["cg-reader"] } },
+      { "name": "cg-admin", "description": "Drop repos, read metrics", "composite": true, "composites": { "realm": ["cg-publisher"] } }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "spannercg-cli",
+      "name": "spannercg CLI and MCP server (engineers)",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "attributes": { "oauth2.device.authorization.grant.enabled": "true" },
+      "protocolMappers": [
+        {
+          "name": "spannercg-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": { "included.custom.audience": "spannercg", "access.token.claim": "true", "id.token.claim": "false" }
+        }
+      ]
+    },
+    {
+      "clientId": "spannercg-ci",
+      "name": "spannercg publisher (CI service account)",
+      "enabled": true,
+      "publicClient": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "dev-ci-secret-change-me",
+      "serviceAccountsEnabled": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "protocolMappers": [
+        {
+          "name": "spannercg-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": { "included.custom.audience": "spannercg", "access.token.claim": "true", "id.token.claim": "false" }
+        }
+      ]
+    }
+  ],
+  "users": [
+    {
+      "username": "service-account-spannercg-ci",
+      "enabled": true,
+      "serviceAccountClientId": "spannercg-ci",
+      "realmRoles": ["cg-publisher"]
+    },
+    {
+      "username": "dev",
+      "enabled": true,
+      "email": "dev@example.invalid",
+      "emailVerified": true,
+      "firstName": "Dev",
+      "lastName": "User",
+      "credentials": [{ "type": "password", "value": "dev", "temporary": false }],
+      "realmRoles": ["cg-admin"]
+    }
+  ]
+}

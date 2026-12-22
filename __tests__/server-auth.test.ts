@@ -141,4 +141,21 @@ describe('JwtVerifier review fixes', () => {
     }
     expect(calls).toBe(1);
   });
+
+  it('discoveryBaseUrl: keys come from an internal URL while tokens keep the public issuer', async () => {
+    const fetched: string[] = [];
+    const internal = idp.issuer.replace('127.0.0.1', 'localhost');
+    const v = new JwtVerifier({
+      issuer: idp.issuer,
+      audience: TEST_AUDIENCE,
+      discoveryBaseUrl: internal,
+      fetchImpl: (async (u: string | URL | Request, init?: RequestInit) => {
+        fetched.push(String(u));
+        return fetch(u, init);
+      }) as typeof fetch,
+    });
+    const p = await v.verify(idp.token({}));
+    expect(p.sub).toBe('user-1');
+    expect(fetched[0]).toBe(`${internal}/.well-known/openid-configuration`);
+  });
 });

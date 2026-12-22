@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: MIT
+# Self-hosted cg-server. Production: `docker compose up -d` with CG_OIDC_ISSUER pointing at your Keycloak.
+# Local trial with a bundled Keycloak: `docker compose --profile dev up -d --build` (see deploy/README.md).
+name: spannercg
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: cg
+      POSTGRES_PASSWORD: ${CG_DB_PASSWORD:-change-me}
+      POSTGRES_DB: cg
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cg -d cg"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  cg-server:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    environment:
+      CG_DATABASE_URL: postgres://cg:${CG_DB_PASSWORD:-change-me}@postgres:5432/cg
+      CG_SNAPSHOT_DIR: /data/snapshots
+      # The issuer must be the URL engineers' tokens are issued under (their `iss` claim).
+      CG_OIDC_ISSUER: ${CG_OIDC_ISSUER:-http://localhost:8080/realms/spannercg}
+      CG_OIDC_AUDIENCE: ${CG_OIDC_AUDIENCE:-spannercg}
+      # Optional: where the server itself reaches Keycloak, if not at the issuer URL (dev: http://keycloak:8080/realms/spannercg).
+      CG_OIDC_DISCOVERY_URL: ${CG_OIDC_DISCOVERY_URL:-}
+      CG_POOL_SIZE: ${CG_POOL_SIZE:-16}
+      CG_MAX_SNAPSHOT_BYTES: ${CG_MAX_SNAPSHOT_BYTES:-1073741824}
+      CG_METRICS_PUBLIC: ${CG_METRICS_PUBLIC:-false}
+    volumes:
+      - snapshots:/data/snapshots
+    ports:
+      - "7400:7400"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  keycloak:
+    profiles: ["dev"]
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KC_ADMIN_PASSWORD:-admin}
+      # Tokens say iss=http://localhost:${KC_PORT}/... (the URL engineers use); containers fetch keys from keycloak:8080.
+      KC_HOSTNAME: http://localhost:${KC_PORT:-8080}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    volumes:
+      - ./keycloak/realm-spannercg.json:/opt/keycloak/data/import/realm-spannercg.json:ro
+    ports:
+      - "${KC_PORT:-8080}:8080"
+
+volumes:
+  pgdata:
+  snapshots:

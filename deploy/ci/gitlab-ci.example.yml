@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: MIT
+# Publish the code graph of this repo to your cg-server on every default-branch push.
+# Needs CI/CD variables: SPANNERCG_SERVER_URL, SPANNERCG_OIDC_ISSUER,
+# SPANNERCG_OIDC_CLIENT_ID (spannercg-ci) and SPANNERCG_OIDC_CLIENT_SECRET (masked).
+# The repo must commit spannercg.json with {"repoId": "group/project"}.
+spannercg-publish:
+  image: node:22-slim
+  stage: deploy
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+  variables:
+    GIT_DEPTH: "0"
+  cache:
+    key: spannercg-$CI_PROJECT_ID
+    paths:
+      - .spannercg/
+  before_script:
+    - npm install -g spannercg
+  script:
+    # Start from the server's current graph (fast incremental sync); a first run indexes from scratch.
+    - spannercg pull --force || true
+    - spannercg sync || spannercg index
+    # Lost a race with another pipeline? Re-base on the newer snapshot and try once more.
+    - spannercg publish || (spannercg pull --force && spannercg sync && spannercg publish)

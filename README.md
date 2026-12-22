@@ -437,3 +437,7 @@ SpannerCG is based on and derived from [CodeGraph](https://github.com/colbymchen
 Eligibility for the [Google Open Source Software Vulnerability Rewards Program](https://bughunters.google.com/open-source-security) is determined by the [Google Open Source Software Vulnerability Reward Program Rules](https://bughunters.google.com/about/rules/open-source/google-open-source-software-vulnerability-reward-program-rules).
 
 Use of Google Cloud Spanner is subject to the [Google Cloud Terms of Service](https://cloud.google.com/terms/).
+
+## Self-host with cg-server (no Google Cloud)
+
+Instead of Spanner, you can run a small self-hosted server. CI publishes each repo's graph to it, and engineers' agents query it after a Keycloak login. It needs Docker and Postgres, plus your existing Keycloak. See [deploy/README.md](deploy/README.md).

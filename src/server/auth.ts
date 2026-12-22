@@ -103,18 +103,23 @@ export class JwtVerifier {
   private keysLoadedAt = 0;
   private loading: Promise<void> | null = null;
   private lastKidRefetch = 0;
+  private readonly discoveryBase: string;
   private lastFailureAt = 0;
   private lastFailure = '';
 
   constructor(opts: {
     issuer: string;
     audience: string;
+    /** Where to fetch discovery/JWKS when the server reaches the IdP by an internal URL
+     *  (e.g. http://keycloak:8080/realms/x). Tokens must still carry `issuer`. */
+    discoveryBaseUrl?: string;
     fetchImpl?: typeof fetch;
     clockSkewSec?: number;
     jwksMaxAgeMs?: number;
     failureBackoffMs?: number;
   }) {
     this.issuer = opts.issuer.replace(/\/+$/, '');
+    this.discoveryBase = (opts.discoveryBaseUrl ?? opts.issuer).replace(/\/+$/, '');
     this.audience = opts.audience;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.skewSec = opts.clockSkewSec ?? 60;
@@ -131,7 +136,7 @@ export class JwtVerifier {
   private loadKeys(): Promise<void> {
     if (!this.loading) {
       this.loading = (async () => {
-        const disc = await this.getJson(`${this.issuer}/.well-known/openid-configuration`);
+        const disc = await this.getJson(`${this.discoveryBase}/.well-known/openid-configuration`);
         if (typeof disc.issuer !== 'string' || disc.issuer.replace(/\/+$/, '') !== this.issuer) {
           throw new Error(`OIDC discovery issuer "${String(disc.issuer)}" does not match configured issuer "${this.issuer}"`);
         }
