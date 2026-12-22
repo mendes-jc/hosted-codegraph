@@ -79,6 +79,8 @@ export async function packSnapshot(
   let schemaVersion: number;
   try {
     copy.exec('PRAGMA journal_mode=DELETE');
+    // A pulled index already carries the bodies it was published with; they may be stale.
+    copy.exec('DROP TABLE IF EXISTS file_contents');
     if (opts.includeSource) {
       copy.exec(
         'CREATE TABLE file_contents (path TEXT PRIMARY KEY, content TEXT NOT NULL, content_hash TEXT NOT NULL)'

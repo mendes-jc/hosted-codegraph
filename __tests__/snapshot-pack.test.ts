@@ -44,6 +44,33 @@ afterEach(() => {
 });
 
 describe('packSnapshot', () => {
+  it('a pulled index (already carrying file_contents) repacks: fresh bodies with includeSource, none without', async () => {
+    // Simulate a pull: the live index now has a stale file_contents table.
+    const live = createDatabase(getDatabasePath(dir)).db;
+    live.exec('CREATE TABLE file_contents (path TEXT PRIMARY KEY, content TEXT NOT NULL, content_hash TEXT NOT NULL)');
+    live.prepare('INSERT INTO file_contents VALUES (?, ?, ?)').run('a.ts', 'stale body', 'x');
+    live.close();
+
+    const withSource = await packSnapshot(dir, { includeSource: true, outDir: out });
+    let u = await openUnpacked(withSource.gzPath);
+    try {
+      const row = u.db.prepare("SELECT content FROM file_contents WHERE path = 'a.ts'").get() as { content: string };
+      expect(row.content).toBe(A);
+    } finally {
+      u.db.close();
+      fs.rmSync(u.dbPath, { force: true });
+    }
+
+    const withoutSource = await packSnapshot(dir, { includeSource: false, outDir: out });
+    u = await openUnpacked(withoutSource.gzPath);
+    try {
+      const t = u.db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'file_contents'").get();
+      expect(t).toBeUndefined();
+    } finally {
+      u.db.close();
+    }
+  });
+
   it('packs a WAL-mode index into a single-file snapshot', async () => {
     const packed = await packSnapshot(dir, { includeSource: true, outDir: out });
     expect(fs.existsSync(packed.gzPath)).toBe(true);

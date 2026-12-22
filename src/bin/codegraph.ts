@@ -827,7 +827,26 @@ program
   .option('--project <id>', 'Google Cloud project id')
   .option('--instance <id>', 'Google Cloud Spanner instance id')
   .option('--registry-db <name>', 'Catalog database name (default: codegraph-registry)')
-  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string }) => {
+  .option('--server <url>', 'Self-hosted cg-server URL (instead of Google Cloud Spanner)')
+  .option('--issuer <url>', 'Keycloak realm URL for --server, e.g. https://sso.example.com/realms/eng')
+  .option('--client-id <id>', 'Keycloak public client for --server (default: spannercg-cli)')
+  .action(async (opts: { reconfigure?: boolean; project?: string; instance?: string; registryDb?: string; server?: string; issuer?: string; clientId?: string }) => {
+    if (opts.server) {
+      if (!opts.issuer) {
+        error('--server needs --issuer <keycloak realm url>.');
+        process.exit(1);
+      }
+      try {
+        const { runConnectServer } = await import('../remote/cli-commands');
+        const { createServerClient } = await import('../remote/server-client');
+        const profile = { url: opts.server.replace(/\/+$/, ''), issuer: opts.issuer.replace(/\/+$/, ''), clientId: opts.clientId ?? 'spannercg-cli' };
+        await runConnectServer(profile, createServerClient(profile), (line) => info(line));
+      } catch (err) {
+        error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+      return;
+    }
     await runConnectFlow({
       reconfigure: opts.reconfigure,
       project: opts.project,
@@ -1927,7 +1946,7 @@ program
       const { formatSpannerBackendLabel } = await import('../db/connection-profile');
       const coords = resolveRegistryCoords();
       if (!coords && options.repo) {
-        error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+        error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg connect --server <url>` (self-hosted cg-server) or `spannercg setup` once (or set SPANNERCG_SERVER_URL, SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
       }
       if (coords) {
@@ -2347,7 +2366,7 @@ program
       if (options.repo) {
         const router = await buildCliRepoRouter();
         if (!router) {
-          error('No shared instance is configured — --repo reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+          error('No shared instance is configured — --repo reads from the shared instance. Run `spannercg connect --server <url>` (self-hosted cg-server) or `spannercg setup` once (or set SPANNERCG_SERVER_URL, SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
           process.exit(1);
         }
         handler.setRepoRouter(router);
@@ -2397,7 +2416,7 @@ async function openRemoteRepoGraph(
   if (!router) {
     throw new Error(
       'No shared instance is configured — `--repo` reads from the shared instance. ' +
-      'Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).',
+      'Run `spannercg connect --server <url>` (self-hosted cg-server) or `spannercg setup` once (or set SPANNERCG_SERVER_URL, SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).',
     );
   }
   let res;
@@ -2440,7 +2459,7 @@ program
     try {
       const router = await buildCliRepoRouter();
       if (!router) {
-        error('No shared instance is configured on this machine — run `spannercg setup` (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+        error('No shared instance is configured on this machine — run `spannercg connect --server <url>` (self-hosted cg-server) or `spannercg setup` (or set SPANNERCG_SERVER_URL, SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
         process.exit(1);
       }
       const repos = await router.listRepos();
@@ -2675,7 +2694,7 @@ program
       if (options.repo) {
         const router = await buildCliRepoRouter();
         if (!router) {
-          error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg setup` once (or set SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
+          error('No shared instance is configured — `--repo` reads from the shared instance. Run `spannercg connect --server <url>` (self-hosted cg-server) or `spannercg setup` once (or set SPANNERCG_SERVER_URL, SPANNERCG_SPANNER_INSTANCE or SPANNERCG_SPANNER_BACKEND=omni).');
           process.exit(1);
         }
         handler.setRepoRouter(router);
@@ -3078,6 +3097,90 @@ program
 /**
  * spannercg unlock [path]
  */
+/** The cg-server profile (env or machine config) or an actionable exit. */
+async function requireServerClient(): Promise<import('../remote/server-client').ServerClient> {
+  const { resolveServerProfile } = await import('../remote/server-profile');
+  const { createServerClient } = await import('../remote/server-client');
+  let profile;
+  try {
+    profile = resolveServerProfile();
+  } catch (err) {
+    error(err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  }
+  if (!profile) {
+    error('No cg-server is configured — run `spannercg connect --server <url> --issuer <keycloak realm url>` (or set SPANNERCG_SERVER_URL, SPANNERCG_OIDC_ISSUER and SPANNERCG_OIDC_CLIENT_ID).');
+    process.exit(1);
+  }
+  return createServerClient(profile);
+}
+
+/**
+ * spannercg login — device login to the configured cg-server's Keycloak.
+ */
+program
+  .command('login')
+  .description('Log in to your self-hosted cg-server (Keycloak device login)')
+  .action(async () => {
+    try {
+      const { resolveServerProfile } = await import('../remote/server-profile');
+      const profile = resolveServerProfile();
+      if (!profile) {
+        error('No cg-server is configured — run `spannercg connect --server <url> --issuer <keycloak realm url>` first.');
+        process.exit(1);
+      }
+      if (profile.clientSecret) {
+        info('SPANNERCG_OIDC_CLIENT_SECRET is set: this environment authenticates as a service account; no login needed.');
+        return;
+      }
+      const { runLogin } = await import('../remote/cli-commands');
+      await runLogin(profile, (line) => info(line));
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+/**
+ * spannercg publish [path] — make this clone's index the repo's current snapshot on cg-server.
+ */
+program
+  .command('publish [path]')
+  .description("Upload this clone's index to the cg-server as the repo's current snapshot (run from CI after index/sync)")
+  .option('--no-source', 'Do not include source bodies (agents then need a local checkout to see code)')
+  .action(async (pathArg: string | undefined, opts: { source: boolean }) => {
+    const projectPath = resolveProjectPath(pathArg);
+    try {
+      const client = await requireServerClient();
+      const { runPublish } = await import('../remote/cli-commands');
+      const { version } = await runPublish(projectPath, { includeSource: opts.source }, client);
+      success(`Published ${version} to ${client.label}.`);
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+/**
+ * spannercg pull [path] — replace this clone's index with the server's current snapshot.
+ */
+program
+  .command('pull [path]')
+  .description("Replace this clone's index with the cg-server's current snapshot (then `spannercg sync` catches up local edits)")
+  .option('--force', 'Replace a local index that was not pulled from the server')
+  .action(async (pathArg: string | undefined, opts: { force?: boolean }) => {
+    const projectPath = resolveProjectPath(pathArg);
+    try {
+      const client = await requireServerClient();
+      const { runPull } = await import('../remote/cli-commands');
+      const r = await runPull(projectPath, { force: !!opts.force }, client);
+      success(r === 'updated' ? `Pulled the current snapshot from ${client.label}.` : 'Already up to date.');
+    } catch (err) {
+      error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
 program
   .command('unlock [path]')
   .description('Remove a stale lock file that is blocking indexing')
