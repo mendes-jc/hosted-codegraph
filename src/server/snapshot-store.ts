@@ -116,6 +116,11 @@ export class LocalDiskSnapshotStore implements SnapshotStore {
           fs.createWriteStream(part)
         );
         fs.renameSync(part, dest);
+        if (!fs.existsSync(src)) {
+          // delete() ran while we were decompressing: don't resurrect a cache copy.
+          fs.rmSync(dest, { force: true });
+          throw new Error('snapshot was deleted while being materialized');
+        }
         return dest;
       } catch (err) {
         fs.rmSync(part, { force: true });
@@ -129,8 +134,11 @@ export class LocalDiskSnapshotStore implements SnapshotStore {
   }
 
   async delete(repoId: string, version: string): Promise<void> {
+    const dest = this.dbPath(repoId, version);
     fs.rmSync(this.gzPath(repoId, version), { force: true });
-    fs.rmSync(this.dbPath(repoId, version), { force: true });
+    // Let an in-flight materialize finish (it sees the .gz gone and cleans up), then sweep.
+    await this.materializing.get(dest)?.catch(() => undefined);
+    fs.rmSync(dest, { force: true });
   }
 
   async ping(): Promise<void> {

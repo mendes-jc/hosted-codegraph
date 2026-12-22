@@ -135,3 +135,38 @@ describe('server-version marker', () => {
     expect(readServerVersion(dir)).toBe('0f8e1c2a-1111-4222-8333-444455556666');
   });
 });
+
+describe('review fixes', () => {
+  it('two concurrent unpacks to the same destination both succeed and leave a valid db', async () => {
+    const packed = await packSnapshot(dir, { includeSource: true, outDir: out });
+    const dest = path.join(out, 'same.db');
+    await Promise.all([unpackSnapshot(packed.gzPath, dest), unpackSnapshot(packed.gzPath, dest)]);
+    const { db } = createDatabase(dest, { readOnly: true });
+    try {
+      expect(getCurrentVersion(db)).toBe(CURRENT_SCHEMA_VERSION);
+    } finally {
+      db.close();
+    }
+    expect(fs.readdirSync(out).filter((f) => f.includes('.tmp'))).toEqual([]);
+  });
+
+  it('waits for a writer holding an exclusive lock instead of failing with SQLITE_BUSY', async () => {
+    const { spawn } = await import('child_process');
+    const live = getDatabasePath(dir);
+    // A separate process takes an EXCLUSIVE lock (locking_mode=EXCLUSIVE + a write), holds it 700ms, then exits.
+    const script = `
+      const { DatabaseSync } = require('node:sqlite');
+      const db = new DatabaseSync(${JSON.stringify(live)});
+      db.exec("PRAGMA locking_mode=EXCLUSIVE");
+      db.exec("BEGIN EXCLUSIVE; INSERT OR REPLACE INTO project_metadata(key,value,updated_at) VALUES('lock-probe','1',0); COMMIT;");
+      process.stdout.write('locked\\n');
+      setTimeout(() => { db.close(); process.exit(0); }, 700);
+    `;
+    const child = spawn(process.execPath, ['-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+    const exited = new Promise((r) => child.once('exit', r));
+    await new Promise<void>((resolve) => child.stdout!.once('data', () => resolve()));
+    const packed = await packSnapshot(dir, { includeSource: false, outDir: out });
+    expect(fs.existsSync(packed.gzPath)).toBe(true);
+    await exited;
+  }, 20_000);
+});

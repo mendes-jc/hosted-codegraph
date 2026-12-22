@@ -12,6 +12,7 @@ import * as path from 'path';
 import * as zlib from 'zlib';
 import { execFileSync } from 'child_process';
 import { pipeline } from 'stream/promises';
+import { randomUUID } from 'crypto';
 import { createDatabase } from '../db/sqlite-adapter';
 import { getCurrentVersion } from '../db/migrations';
 import { getDatabasePath } from '../db';
@@ -63,6 +64,9 @@ export async function packSnapshot(
   // 1. Consistent copy from a read-only connection.
   const live = createDatabase(livePath, { readOnly: true }).db;
   try {
+    // A running daemon/MCP server may hold the lock briefly (checkpoint on
+    // close, WAL restart); wait like every other connection in the codebase.
+    live.exec('PRAGMA busy_timeout = 5000');
     live.prepare('VACUUM INTO ?').run(dbPath);
   } finally {
     live.close();
@@ -115,9 +119,9 @@ export async function packSnapshot(
   };
 }
 
-/** Decompress to `<dest>.tmp`, then rename over `dest` (readers never see a partial file). */
+/** Decompress to a unique `<dest>.<uuid>.tmp`, then rename over `dest` (readers never see a partial file). */
 export async function unpackSnapshot(gzPath: string, destDbPath: string): Promise<void> {
-  const tmp = destDbPath + '.tmp';
+  const tmp = `${destDbPath}.${randomUUID()}.tmp`;
   fs.mkdirSync(path.dirname(destDbPath), { recursive: true });
   try {
     await pipeline(fs.createReadStream(gzPath), zlib.createGunzip(), fs.createWriteStream(tmp));

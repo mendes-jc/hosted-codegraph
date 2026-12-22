@@ -122,3 +122,19 @@ describe('LocalDiskSnapshotStore', () => {
     await new LocalDiskSnapshotStore(root).ping();
   });
 });
+
+describe('LocalDiskSnapshotStore review fixes', () => {
+  it('delete() during an in-flight materialize leaves no orphan cache file', async () => {
+    const store = new LocalDiskSnapshotStore(root);
+    // ~32 MiB of pseudo-random-ish but compressible data so decompression takes a few ticks.
+    const chunk = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < chunk.length; i++) chunk[i] = (i * 31) & 0xff;
+    await store.put('acme/x', V1, gzStream(Buffer.concat(Array(32).fill(chunk))), 1 << 30);
+    const m = store.materialize('acme/x', V1).catch((e) => e);
+    await new Promise((r) => setImmediate(r));
+    await store.delete('acme/x', V1);
+    await m;
+    const files = walk(root).filter((p) => fs.statSync(p).isFile());
+    expect(files).toEqual([]);
+  });
+});
