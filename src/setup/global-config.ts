@@ -35,6 +35,8 @@ export interface GlobalSpannerConfig {
   /** Local Spanner Omni endpoint (host:port on loopback, e.g. localhost:15000).
    *  Absent for Google Cloud Spanner via ADC. Coordinates only; NEVER credentials. */
   endpoint?: string;
+  /** Self-hosted cg-server coordinates (no credentials; a CI client secret only ever comes from env). */
+  server?: { url: string; issuer: string; clientId: string };
 }
 
 /** Resolve the config directory: `%APPDATA%\spannercg` on Windows, else
@@ -50,6 +52,13 @@ export function globalConfigDir(env: NodeJS.ProcessEnv = process.env): string {
 
 export function globalConfigPath(env: NodeJS.ProcessEnv = process.env): string {
   return path.join(globalConfigDir(env), 'config.json');
+}
+
+function parseServerBlock(v: unknown): GlobalSpannerConfig['server'] {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  if (typeof o.url !== 'string' || typeof o.issuer !== 'string' || typeof o.clientId !== 'string') return undefined;
+  return { url: o.url, issuer: o.issuer, clientId: o.clientId };
 }
 
 /** Read the on-disk default (no env overlay). Returns {} when absent/corrupt —
@@ -72,6 +81,7 @@ export function readGlobalConfig(env: NodeJS.ProcessEnv = process.env): GlobalSp
         instance: typeof c.instance === 'string' ? c.instance : undefined,
         registryDatabase: typeof c.registryDatabase === 'string' ? c.registryDatabase : undefined,
         endpoint: typeof c.endpoint === 'string' ? c.endpoint : undefined,
+        server: parseServerBlock(c.server),
       };
     }
     process.stderr.write(`[spannercg] Warning: ignoring malformed config file at ${cfgPath} (expected a JSON object).\n`);
