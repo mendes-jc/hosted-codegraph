@@ -23,6 +23,9 @@
  * construction: openAttachedFromConfig wires only the query layers.
  */
 
+import { createServerClient, type ServerClient } from '../remote/server-client';
+import { resolveServerProfile } from '../remote/server-profile';
+import { resolveRegistryCoords } from '../db/attach-resolver';
 import * as os from 'os';
 import * as path from 'path';
 import type { CodeGraph } from '../index';
@@ -38,6 +41,10 @@ import {
 export interface RepoRouterDeps {
   listRepos?: () => Promise<RegistryRepoRow[]>;
   openGraph?: (cfg: SpannerBackendConfig, displayRoot: string) => Promise<CodeGraph>;
+  /** Open a repo by its catalog entry instead of a Spanner config (cg-server). When set, `reg` is display-only. */
+  openRepo?: (repo: RepoInfo, displayRoot: string) => Promise<CodeGraph>;
+  /** Display label for the instance (cg-server URL), overriding the Spanner-derived one. */
+  label?: string;
   /** Override the freshness TTL (ms) before `resolve()` re-queries the catalog
    *  for an already-open repo handle. Defaults to `SPANNERCG_REPO_RESOLVE_TTL_MS` (5,000ms). */
   resolveFreshnessTtlMs?: number;
@@ -134,8 +141,19 @@ export class RepoRouter {
     private readonly deps?: RepoRouterDeps
   ) {}
 
+  /** Serve every repo published on a self-hosted cg-server. */
+  static forServer(client: ServerClient, opts: Pick<RepoRouterDeps, 'resolveFreshnessTtlMs'> = {}): RepoRouter {
+    return new RepoRouter({ instance: client.label } as Omit<RegistryBackendConfig, 'repoId'>, {
+      ...opts,
+      label: client.label,
+      listRepos: () => client.listRepos(),
+      openRepo: async (r, root) => (await import('../index')).CodeGraph.openAttachedToServer(client, r.repoId, root),
+    });
+  }
+
   /** The instance the router serves, for display (`omni @ <endpoint>` on Omni). */
   get instanceLabel(): string {
+    if (this.deps?.label) return this.deps.label;
     return isOmniConfig(this.reg) ? formatSpannerBackendLabel(this.reg) : this.reg.instance;
   }
 
@@ -257,10 +275,6 @@ export class RepoRouter {
     if (inFlight) return inFlight;
 
     this.evictIdle();
-    const cfg: SpannerBackendConfig = {
-      ...fromConnectionProfile(toConnectionProfile(this.reg)),
-      database: repo.graphDatabase,
-    };
     const displayRoot = path.join(
       os.tmpdir(),
       'spannercg-remote',
@@ -268,9 +282,18 @@ export class RepoRouter {
     );
 
     const p = (async () => {
-      const cg = this.deps?.openGraph
-        ? await this.deps.openGraph(cfg, displayRoot)
-        : await (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot);
+      let cg: CodeGraph;
+      if (this.deps?.openRepo) {
+        cg = await this.deps.openRepo(repo, displayRoot);
+      } else {
+        const cfg: SpannerBackendConfig = {
+          ...fromConnectionProfile(toConnectionProfile(this.reg)),
+          database: repo.graphDatabase,
+        };
+        cg = this.deps?.openGraph
+          ? await this.deps.openGraph(cfg, displayRoot)
+          : await (await import('../index')).CodeGraph.openAttachedFromConfig(cfg, displayRoot);
+      }
       if (this.closed) {
         try { cg.destroy(); } catch { /* best effort */ }
         return cg;
@@ -326,3 +349,21 @@ export class RepoRouter {
 
 // Isolated so the one Date.now() in this module is easy to see (and mock).
 function nowMs(): number { return Date.now(); }
+
+/**
+ * The router this machine should use for cross-repo questions: a configured
+ * cg-server first, else the Spanner registry, else none. A half-configured
+ * server env (URL without issuer/client id) is ignored here, so it never
+ * breaks a working Spanner setup.
+ */
+export function configuredRepoRouter(env: NodeJS.ProcessEnv = process.env): RepoRouter | null {
+  let profile = null;
+  try {
+    profile = resolveServerProfile(env);
+  } catch {
+    profile = null;
+  }
+  if (profile) return RepoRouter.forServer(createServerClient(profile, env));
+  const coords = resolveRegistryCoords(env);
+  return coords ? new RepoRouter(coords) : null;
+}

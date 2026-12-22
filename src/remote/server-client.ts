@@ -241,7 +241,7 @@ export class ServerClient {
   }
 }
 
-export function createServerClient(p: ServerProfile): ServerClient {
-  const t = Number(process.env.SPANNERCG_SERVER_TIMEOUT_MS);
-  return new ServerClient(p, new TokenProvider(p), { timeoutMs: Number.isFinite(t) && t > 0 ? t : DEFAULT_TIMEOUT_MS });
+export function createServerClient(p: ServerProfile, env: NodeJS.ProcessEnv = process.env): ServerClient {
+  const t = Number(env.SPANNERCG_SERVER_TIMEOUT_MS);
+  return new ServerClient(p, new TokenProvider(p, { env }), { timeoutMs: Number.isFinite(t) && t > 0 ? t : DEFAULT_TIMEOUT_MS });
 }

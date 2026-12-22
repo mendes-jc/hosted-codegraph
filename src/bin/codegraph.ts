@@ -2371,11 +2371,8 @@ program
  * the caller reports it.
  */
 async function buildCliRepoRouter(): Promise<import('../mcp/repo-router').RepoRouter | null> {
-  const { RepoRouter } = await import('../mcp/repo-router');
-  const { resolveRegistryCoords } = await import('../db/attach-resolver');
-  const coords = resolveRegistryCoords();
-  if (!coords) return null;
-  return new RepoRouter(coords);
+  const { configuredRepoRouter } = await import('../mcp/repo-router');
+  return configuredRepoRouter();
 }
 
 /**
