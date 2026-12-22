@@ -35,7 +35,7 @@ spannercg repos
 
 ## Production
 
-1. **Keycloak.** Create the following in your realm. `keycloak/realm-spannercg.json` has the same setup, ready to import.
+1. **Keycloak.** Create the following in your realm. `keycloak/realm-spannercg.json` shows the same setup, but it is a **dev reference**: it contains a `dev`/`dev` admin user and a placeholder CI secret. If you import it anywhere else, first delete the `dev` user and regenerate the `spannercg-ci` client secret.
    - Realm roles `cg-reader`, `cg-publisher` (which includes `cg-reader`) and `cg-admin` (which includes `cg-publisher`).
    - A **public** client `spannercg-cli` with *OAuth 2.0 Device Authorization Grant* enabled.
    - A **confidential** client `spannercg-ci` with *Service accounts* enabled. Give its service account the `cg-publisher` role.
@@ -59,7 +59,7 @@ spannercg repos
 
 ## Publishing from CI
 
-See `ci/gitlab-ci.example.yml`. Each repo commits `spannercg.json` with its `repoId`, and the CI variables provide the server and the `spannercg-ci` client secret. A pipeline pulls the current snapshot, runs an incremental sync, and publishes. If another pipeline published first, the server answers 409. The job then pulls again, syncs and retries once.
+See `ci/gitlab-ci.example.yml`. Install the CLI in CI from your own build of this fork (set `SPANNERCG_NPM_SPEC`, for example to a tarball from `npm pack` in your package registry). The npm package called `spannercg` is a different project. The job runs one publish at a time per project, and it skips commits that are no longer the head of the default branch, so a late pipeline can't overwrite a newer graph. Each repo commits `spannercg.json` with its `repoId`, and the CI variables provide the server and the `spannercg-ci` client secret. A pipeline pulls the current snapshot, runs an incremental sync, and publishes. If another pipeline published first, the server answers 409. The job then pulls again, syncs and retries once.
 
 ## Engineers
 

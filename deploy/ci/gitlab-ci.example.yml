@@ -1,24 +1,35 @@
 # SPDX-License-Identifier: MIT
 # Publish the code graph of this repo to your cg-server on every default-branch push.
-# Needs CI/CD variables: SPANNERCG_SERVER_URL, SPANNERCG_OIDC_ISSUER,
-# SPANNERCG_OIDC_CLIENT_ID (spannercg-ci) and SPANNERCG_OIDC_CLIENT_SECRET (masked).
+# CI/CD variables:
+#   SPANNERCG_SERVER_URL, SPANNERCG_OIDC_ISSUER, SPANNERCG_OIDC_CLIENT_ID (spannercg-ci),
+#   SPANNERCG_OIDC_CLIENT_SECRET (masked),
+#   SPANNERCG_NPM_SPEC — where to install the CLI with server support from: your build of this
+#     fork, e.g. a tarball from `npm pack` in your package registry. (The npm package named
+#     "spannercg" is unrelated; do not install it.)
 # The repo must commit spannercg.json with {"repoId": "group/project"}.
 spannercg-publish:
-  image: node:22-slim
+  image: node:22            # full image: includes git, which indexing uses for the file list and commit sha
   stage: deploy
   rules:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
-  variables:
-    GIT_DEPTH: "0"
+  resource_group: spannercg-publish   # one publish at a time per project
   cache:
     key: spannercg-$CI_PROJECT_ID
     paths:
       - .spannercg/
   before_script:
-    - npm install -g spannercg
+    - test -n "$SPANNERCG_NPM_SPEC" || { echo "Set SPANNERCG_NPM_SPEC to your spannercg build"; exit 1; }
+    - npm install -g "$SPANNERCG_NPM_SPEC"
   script:
+    # An older pipeline that ran late must not overwrite a newer commit's graph.
+    - |
+      head=$(git ls-remote origin "refs/heads/$CI_DEFAULT_BRANCH" | cut -f1)
+      if [ -n "$head" ] && [ "$head" != "$CI_COMMIT_SHA" ]; then
+        echo "A newer commit ($head) is on $CI_DEFAULT_BRANCH; its pipeline publishes. Skipping."
+        exit 0
+      fi
     # Start from the server's current graph (fast incremental sync); a first run indexes from scratch.
     - spannercg pull --force || true
     - spannercg sync || spannercg index
-    # Lost a race with another pipeline? Re-base on the newer snapshot and try once more.
+    # Lost a race with another publisher? Re-base on the newer snapshot and try once more.
     - spannercg publish || (spannercg pull --force && spannercg sync && spannercg publish)

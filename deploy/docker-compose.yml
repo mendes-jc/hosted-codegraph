@@ -41,6 +41,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # The server gives in-flight uploads 25 s after SIGTERM; Docker's default is 10 s.
+    stop_grace_period: 30s
     restart: unless-stopped
 
   keycloak:
