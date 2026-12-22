@@ -562,26 +562,36 @@ export async function pushFileContents(
   for (const p of paths) {
     const rec = localByPath.get(p);
     if (!rec) continue;
-    // STRICT containment (no allowSymlinkEscape): a body that would be SERVED
-    // to a checkout-free consumer must never carry out-of-root bytes reached
-    // through an in-root symlink escape — that would persist a #527 leak into
-    // the shared store. Skip such files (their graph rows still index).
-    const abs = validatePathWithinRoot(projectRoot, p);
-    if (abs === null) continue;
-    let text: string;
-    try {
-      text = fs.readFileSync(abs, 'utf-8');
-    } catch {
-      continue; // file gone/unreadable at push time — no body stored
-    }
-    if (MAX_STORED_CONTENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_STORED_CONTENT_BYTES) continue;
-    // Truthfulness gate: only store bytes that match the hash the graph rows
-    // were derived from. Same sha256-over-utf8 as extraction's hashContent.
-    const hash = createHash('sha256').update(text).digest('hex');
-    if (hash !== rec.contentHash) continue;
+    const text = readVerifiedSource(projectRoot, rec);
+    if (text === null) continue;
     entries.push({ path: p, content: text, contentHash: rec.contentHash });
   }
   await store.putFileContents(entries);
+}
+
+/**
+ * The source body of one indexed file, fit to SERVE to a checkout-free
+ * consumer — or null. Shared by the Spanner push and the self-hosted snapshot
+ * packer so both apply the identical gate:
+ *  - STRICT containment (no allowSymlinkEscape): never carry out-of-root bytes
+ *    reached through an in-root symlink escape (a #527 leak into a shared store);
+ *  - unreadable / gone → null;
+ *  - over MAX_STORED_CONTENT_BYTES → null;
+ *  - truthfulness: sha256-over-utf8 must equal the content hash the graph rows
+ *    were derived from (a mid-edit race would make a stale answer look verbatim).
+ */
+export function readVerifiedSource(projectRoot: string, rec: FileRecord): string | null {
+  const abs = validatePathWithinRoot(projectRoot, rec.path);
+  if (abs === null) return null;
+  let text: string;
+  try {
+    text = fs.readFileSync(abs, 'utf-8');
+  } catch {
+    return null;
+  }
+  if (MAX_STORED_CONTENT_BYTES && Buffer.byteLength(text, 'utf8') > MAX_STORED_CONTENT_BYTES) return null;
+  const hash = createHash('sha256').update(text).digest('hex');
+  return hash === rec.contentHash ? text : null;
 }
 
 /** Restore cross-file edges INTO the changed files from UNCHANGED files
