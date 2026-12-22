@@ -63,4 +63,12 @@ describe('method lists', () => {
   it('REMOTE_EXTRA_METHODS is exactly getFileContents', () => {
     expect([...REMOTE_EXTRA_METHODS]).toEqual(['getFileContents']);
   });
+  it('undefined array slots round-trip as undefined (positional optional args), not null', () => {
+    const back = decodeWire<unknown[]>(encodeWire(['id', undefined, 'prov', undefined]));
+    expect(back).toEqual(['id', undefined, 'prov', undefined]);
+    expect(back[1]).toBeUndefined();
+    expect(back).toHaveLength(4);
+    // user data that looks like the tag is escaped like the other tags
+    expect(decodeWire(encodeWire([{ $undef: 1 }]))).toEqual([{ $undef: 1 }]);
+  });
 });

@@ -5,7 +5,8 @@
  * Encoding (recursive, order-preserving):
  *   Map  -> {"$map": [[k, v], ...]}
  *   Set  -> {"$set": [v, ...]}
- *   a plain object that itself has a "$map", "$set" or "$obj" key
+ *   undefined array slot -> {"$undef": 1}   (optional positional args stay undefined, not null)
+ *   a plain object that itself has a "$map", "$set", "$undef" or "$obj" key
  *        -> {"$obj": {...}}   (escape, so user data never decodes as a tag)
  * Undefined object fields are dropped, exactly as JSON.stringify does.
  */
@@ -14,7 +15,7 @@
 export const REMOTE_EXTRA_METHODS = ['getFileContents'] as const;
 export type RemoteExtraMethod = (typeof REMOTE_EXTRA_METHODS)[number];
 
-const TAGS = ['$map', '$set', '$obj'];
+const TAGS = ['$map', '$set', '$undef', '$obj'];
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   if (v === null || typeof v !== 'object') return false;
@@ -36,8 +37,7 @@ function toWire(value: unknown): unknown {
     return { $set: [...value].map(toWire) };
   }
   if (Array.isArray(value)) {
-    // Match JSON.stringify: undefined array slots become null.
-    return value.map((v) => (v === undefined ? null : toWire(v)));
+    return value.map((v) => (v === undefined ? { $undef: 1 } : toWire(v)));
   }
   if (isPlainObject(value)) {
     const out: Record<string, unknown> = {};
@@ -61,6 +61,7 @@ function fromWire(value: unknown): unknown {
       if (keys[0] === '$set' && Array.isArray(value.$set)) {
         return new Set((value.$set as unknown[]).map(fromWire));
       }
+      if (keys[0] === '$undef' && value.$undef === 1) return undefined;
       if (keys[0] === '$obj' && isPlainObject(value.$obj)) {
         const out: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(value.$obj)) put(out, k, fromWire(v));
