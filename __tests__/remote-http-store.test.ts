@@ -215,6 +215,49 @@ describe('HttpStore', () => {
     }
   });
 
+  it('a server that stalls the body after sending headers → one retry, then ServerUnreachableError (Review Focus 2)', async () => {
+    let requests = 0;
+    const stalling = http.createServer((req, res) => {
+      requests++;
+      req.resume();
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.write('{"result":'); // ...and never finishes
+    });
+    await new Promise<void>((r) => stalling.listen(0, '127.0.0.1', r));
+    const at = `http://127.0.0.1:${(stalling.address() as AddressInfo).port}`;
+    try {
+      const err = await client({ at, timeoutMs: 200 }).query(REPO, 'getStats', []).catch((e) => e);
+      expect(err).toBeInstanceOf(ServerUnreachableError);
+      expect(err.message).toContain(at);
+      expect(err.message).toContain('200');
+      expect(requests).toBe(2);
+    } finally {
+      stalling.closeAllConnections();
+      stalling.close();
+    }
+  });
+
+  it('non-JSON error bodies (e.g. from a proxy) map the status to the API error codes', async () => {
+    const proxy = http.createServer((req, res) => {
+      req.resume();
+      const status = req.url!.includes('forbidden') ? 403 : req.url!.includes('missing') ? 404 : 401;
+      res.writeHead(status, { 'content-type': 'text/html' });
+      res.end('<html>nope</html>');
+    });
+    await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
+    const at = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
+    try {
+      const c = client({ at });
+      expect((await c.query('acme/unauth', 'getStats', []).catch((e) => e)).code).toBe('unauthorized');
+      expect((await c.query('acme/forbidden', 'getStats', []).catch((e) => e)).code).toBe('forbidden');
+      expect((await c.query('acme/missing', 'getStats', []).catch((e) => e)).code).toBe('repo_not_found');
+      expect(await c.getRepo('acme/missing')).toBeNull();
+    } finally {
+      proxy.closeAllConnections();
+      proxy.close();
+    }
+  });
+
   it('PUT is not retried on 500', async () => {
     let puts = 0;
     const failing = http.createServer((req, res) => {

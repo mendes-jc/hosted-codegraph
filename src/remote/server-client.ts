@@ -46,7 +46,27 @@ interface RequestOpts {
   timeoutMs: number;
   /** Statuses returned to the caller instead of thrown (e.g. 304). */
   pass?: number[];
+  /** Read the whole body inside the attempt, so a stalled body counts as a network failure (retried, then ServerUnreachableError). */
+  readText?: boolean;
 }
+
+interface Answer {
+  res: Response;
+  /** The body, when the request asked for readText. */
+  text: string;
+}
+
+/** Codes for error responses that carry no JSON body (proxies, load balancers). */
+const STATUS_CODES: Record<number, string> = {
+  400: 'bad_request',
+  401: 'unauthorized',
+  403: 'forbidden',
+  404: 'repo_not_found',
+  409: 'version_conflict',
+  413: 'payload_too_large',
+  422: 'snapshot_invalid',
+  503: 'unavailable',
+};
 
 function timeoutLike(err: unknown): boolean {
   const name = (err as { name?: string })?.name;
@@ -74,7 +94,7 @@ export class ServerClient {
     return `/v1/repos/${encodeURIComponent(repoId)}${suffix}`;
   }
 
-  private async request(o: RequestOpts): Promise<Response> {
+  private async request(o: RequestOpts): Promise<Answer> {
     const attempts = o.retry ? 2 : 1;
     let reauthed = false;
     let lastNetworkError: unknown = null;
@@ -101,7 +121,15 @@ export class ServerClient {
         i--; // a refreshed token does not use up the retry
         continue;
       }
-      if (res.ok || o.pass?.includes(res.status)) return res;
+      if (res.ok || o.pass?.includes(res.status)) {
+        if (!o.readText) return { res, text: '' };
+        try {
+          return { res, text: await res.text() }; // still bounded by the attempt's signal
+        } catch (err) {
+          lastNetworkError = err;
+          continue;
+        }
+      }
       if (res.status >= 500 && i + 1 < attempts) {
         await res.body?.cancel().catch(() => undefined);
         continue;
@@ -115,7 +143,7 @@ export class ServerClient {
   }
 
   private async toServerError(res: Response): Promise<ServerError> {
-    let code = res.status >= 500 ? 'internal' : 'bad_request';
+    let code = STATUS_CODES[res.status] ?? (res.status >= 500 ? 'internal' : 'bad_request');
     let message = `cg-server answered HTTP ${res.status}`;
     try {
       const body = (await res.json()) as { error?: { code?: unknown; message?: unknown } };
@@ -128,8 +156,8 @@ export class ServerClient {
   }
 
   async listRepos(): Promise<RegistryRepoRow[]> {
-    const res = await this.request({ method: 'GET', path: '/v1/repos', retry: true, timeoutMs: this.timeoutMs });
-    const { repos } = (await res.json()) as { repos: ServerRepoRow[] };
+    const { text } = await this.request({ method: 'GET', path: '/v1/repos', retry: true, timeoutMs: this.timeoutMs, readText: true });
+    const { repos } = JSON.parse(text) as { repos: ServerRepoRow[] };
     return repos.map((r) => ({
       repo_id: r.repoId,
       git_remote: null,
@@ -147,8 +175,8 @@ export class ServerClient {
 
   async getRepo(repoId: string): Promise<ServerRepoRow | null> {
     try {
-      const res = await this.request({ method: 'GET', path: this.repoPath(repoId), retry: true, timeoutMs: this.timeoutMs });
-      return (await res.json()) as ServerRepoRow;
+      const { text } = await this.request({ method: 'GET', path: this.repoPath(repoId), retry: true, timeoutMs: this.timeoutMs, readText: true });
+      return JSON.parse(text) as ServerRepoRow;
     } catch (err) {
       if (err instanceof ServerError && err.code === 'repo_not_found') return null;
       throw err;
@@ -156,19 +184,20 @@ export class ServerClient {
   }
 
   async query<T>(repoId: string, method: string, args: unknown[], projectNameTokens?: string[]): Promise<T> {
-    const res = await this.request({
+    const { text } = await this.request({
       method: 'POST',
       path: this.repoPath(repoId, '/query'),
       headers: { 'content-type': 'application/json' },
       body: encodeWire({ method, args, ...(projectNameTokens?.length ? { projectNameTokens } : {}) }),
       retry: true,
       timeoutMs: this.timeoutMs,
+      readText: true,
     });
-    return decodeWire<{ result: T }>(await res.text()).result;
+    return decodeWire<{ result: T }>(text).result;
   }
 
   async downloadSnapshot(repoId: string, destGz: string, ifNoneMatch?: string): Promise<{ version: string } | 'not-modified'> {
-    const res = await this.request({
+    const { res } = await this.request({
       method: 'GET',
       path: this.repoPath(repoId, '/snapshot'),
       headers: ifNoneMatch ? { 'if-none-match': `"${ifNoneMatch}"` } : {},
@@ -192,7 +221,7 @@ export class ServerClient {
   }
 
   async uploadSnapshot(repoId: string, packed: PackedSnapshot, ifMatch: string | null): Promise<{ version: string }> {
-    const res = await this.request({
+    const { text } = await this.request({
       method: 'PUT',
       path: this.repoPath(repoId, '/snapshot'),
       headers: {
@@ -206,8 +235,9 @@ export class ServerClient {
       body: () => Readable.toWeb(fs.createReadStream(packed.gzPath)) as unknown as NonNullable<RequestInit["body"]>,
       retry: false,
       timeoutMs: this.transferTimeoutMs,
+      readText: true,
     });
-    return (await res.json()) as { version: string };
+    return JSON.parse(text) as { version: string };
   }
 }
 
