@@ -85,6 +85,29 @@ export type GraphStoreMethodName =
   | 'getNamesForSegment'
   | 'getDistinctNodeNames';
 
+/**
+ * Runtime twin of `GraphStoreMethodName` — the cg-server query allowlist and
+ * HttpStore's method set (self-hosted backend). Kept exhaustive by the
+ * compile-time check below: adding a name to the union without listing it
+ * here fails `tsc`.
+ */
+export const GRAPH_STORE_METHODS = [
+  'getNodeById', 'getNodesByIds', 'getNodesByFile', 'getNodesByKind', 'getNodesByName',
+  'getNodesByNamePrefix', 'getNodesByLowerName', 'getNodesByQualifiedNameExact',
+  'getOutgoingEdges', 'getIncomingEdges', 'getEdgesForNodes', 'findEdgesBetweenNodes',
+  'searchNodes', 'findNodesByExactName', 'findNodesByNameSubstring',
+  'getFileByPath', 'getAllFiles', 'getAllFilePaths', 'getDependentFilePaths',
+  'getDependencyFilePaths', 'getNodeNamesByFiles',
+  'getStats', 'getNodeAndEdgeCount', 'getUnresolvedReferencesCount', 'getLastIndexedAt',
+  'getDominantFile', 'getTopRouteFile', 'getRoutingManifest',
+  'getMetadata', 'setMetadata', 'getSegmentNameCounts', 'getSegmentCoOccurrence',
+  'getNamesForSegment', 'getDistinctNodeNames',
+] as const satisfies readonly GraphStoreMethodName[];
+
+type MissingGraphStoreMethod = Exclude<GraphStoreMethodName, (typeof GRAPH_STORE_METHODS)[number]>;
+// Compile-time exhaustiveness: `true` only type-checks when nothing is missing.
+export const GRAPH_STORE_METHODS_EXHAUSTIVE: [MissingGraphStoreMethod] extends [never] ? true : false = true;
+
 type Asyncify<F> = F extends (...args: infer A) => infer R
   ? (...args: A) => Promise<Awaited<R>>
   : never;
