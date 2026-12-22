@@ -1,0 +1,95 @@
+# Self-hosted backend: decisions made during implementation
+
+Collected from the implementation ledger. **Rulings** are calls made during the build where the plan was silent or wrong, each with what it costs if wrong. **Deferred minors** are known small issues, not fixed yet.
+
+## Rulings
+
+- - T6→T7: JwtVerifier.verify(bearer) — T7 strips "Bearer " prefix before calling. Ruling: verify() takes the raw token (no prefix) — plan ambiguous — cost if wrong: one strip call.
+- Task 0: Ruling: workspace excluded via .git/info/exclude (local only) rather than editing .gitignore — keeps upstream file untouched — cost if wrong: none
+- Task 1: Ruling: type-level exhaustiveness check lives in src/db/driver.ts (GRAPH_STORE_METHODS_EXHAUSTIVE) instead of the test — tsconfig rootDir=src so tests are never type-checked; proved by deleting a name → TS2322 — cost if wrong: none
+- Task 1: Ruling: codec walks values itself instead of JSON.stringify replacer/reviver — replacer sees toJSON-converted values; interface unchanged — cost if wrong: none
+- Task 2: Ruling: languages/extractorVersion read with raw SQL on the copy (files.language, project_metadata.indexed_with_version) instead of QueryBuilder.getStats()/getIndexBuildInfo() — same source columns, avoids building a QueryBuilder on a scratch copy — cost if wrong: none
+- Task 2: Ruling: added a symlink-escape characterization test for readVerifiedSource — the moved gate had only Omni-gated coverage — cost if wrong: none
+- Task 3: Ruling: LocalDiskSnapshotStore takes { maxDbBytes } (default 16 GiB) and materialize() throws PayloadTooLargeError past it — gzip-bomb guard: the compressed-upload cap alone lets a tiny upload fill the disk on decompress — cost if wrong: a legit >16 GiB graph needs the option raised
+- Task 4: Ruling: RepoPool(store, capacity, graceMs=2000) — retired/evicted handles close after a grace period instead of immediately — an in-flight request holding the old handle across an await would otherwise hit "database not open" during a republish — cost if wrong: an old snapshot's fd stays open ≤2s
+- Task 4: Ruling: SnapshotHandle.isClosed() added (not in plan interface) — needed to assert retirement/eviction in tests — cost if wrong: none
+- Task 4: Ruling: snapshots opened truly read-only (QueryBuilder prepares lazily), so the plan's read-write fallback was not needed — cost if wrong: none
+- Task 4: Ruling: shared test fixture __tests__/helpers/server-fixture.ts (3-file call chain helper→middle→main) for Tasks 4–12 — cost if wrong: none
+- Task 5: Ruling: snapshot_versions has a BIGSERIAL seq for newest-first ordering (created_at can tie within a transaction burst); PostgresServerRegistry.truncateForTests() test helper; schema setup under pg_advisory_xact_lock so concurrent replicas don't race CREATE TABLE — cost if wrong: none
+- Task 6: Ruling: the 30s cool-down applies only to unknown-kid REFETCHES (not the first load), so a real rotation is picked up immediately and forged kids can't trigger repeated fetches; discovery issuer must equal the configured issuer — cost if wrong: none
+- Task 6: Ruling: reusable fake IdP __tests__/helpers/oidc-fixture.ts (discovery, JWKS, signing, pluggable device/token endpoints) for Tasks 7–12 — cost if wrong: none
+- Task 6: Ruling: new error code "unavailable" (HTTP 503) beyond the Global Constraints list — an IdP outage must not read as "log in again" — cost if wrong: client must map one more code
+- Task 7: Ruling: extra error code "not_found" (404) for unknown routes — repo_not_found would mislead — cost if wrong: none
+- Task 7: Ruling: route on the RAW req.url path, not new URL().pathname — URL() resolves %2e%2e dot segments into a different route; raw path makes them hit repo-id validation (400) — cost if wrong: none
+- Task 7: Ruling: rejected bodies are drained, never destroyed (readBody stops buffering past cap; PUT uploads via a PassThrough so pipeline aborts don't destroy req) — destroying req made clients see "fetch failed" instead of 413 — cost if wrong: server reads (and discards) up to the client's full body
+- Task 7: Ruling: PUT checks the CAS precondition before accepting the upload (cheap 409), and again atomically in advance() — cost if wrong: none
+- Task 7: Ruling: errors thrown inside dispatch (bad arg types, SQLite errors) → 400 bad_request with a ≤200-char message; non-dispatch failures → 500 — cost if wrong: a genuine server bug in a query method surfaces as 400
+- Task 7: Ruling: clampArgs in dispatch: every top-level number floored at 0; positional limits (getDistinctNodeNames, getNamesForSegment, getNodesByNamePrefix, getRoutingManifest, getSegmentCoOccurrence) and SearchOptions.limit capped at 10000 — cost if wrong: legit result sets >10k truncated
+- Task 7: Ruling: X-CG-* metadata headers are sanitized (head sha hex 40–64, languages ≤64 × [a-z0-9+#._-]{1,32}, extractor ≤64 chars) — cost if wrong: odd language names dropped
+- Task 7: Ruling: GET /v1/repos filters rows through policy.canRead — keeps the per-repo policy hook meaningful for listing — cost if wrong: none
+- Task 7: Ruling: test teardown calls server.closeAllConnections() — server.close() otherwise waits out the client keep-alive (≈3s) — cost if wrong: none
+- Task 8: Ruling: resolveServerProfile/writeServerProfile/TokenProvider/deviceLogin take an `env` (for XDG config paths) instead of a credentialsPath option — matches global-config's existing env-parameter pattern and keeps tests hermetic — cost if wrong: none
+- Task 8: Ruling: SPANNERCG_SERVER_URL without issuer/client id throws naming the missing vars (plan was silent) — fail loudly in CI — cost if wrong: none
+- Task 8: Ruling: invalid_grant/invalid_client on refresh deletes the stored refresh token before raising AuthRequiredError; rotated refresh tokens are persisted; concurrent getAccessToken calls share one request; TokenProvider.invalidate() added for Task 9's 401 retry — cost if wrong: none
+- Task 8: Ruling: device login requests scope "openid" only (no offline_access) — offline tokens need an extra Keycloak role; session-length refresh tokens are enough — cost if wrong: engineers re-login when the Keycloak SSO session max expires
+- Task 7: Ruling: refused bodies are drained up to 16 MiB / 2 s, then the socket is destroyed; no "Connection: close" header (undici fetch reports a failed request instead of the 413 when the server closes mid-send) — cost if wrong: up to 16 MiB read per refused request
+- Task 7: Ruling: no concurrency limit on materialize+validate yet — the worker removes the event-loop stall, which was the user-visible effect; publishes come from CI — cost if wrong: two simultaneous multi-GB publishes need 2× scratch disk
+- Task 9: Ruling: wire codec gains a "$undef" tag for undefined array slots (Task 1 encoded them as null, so searchNodes(q, undefined) reached the server as null and bypassed `options = {}` defaults) — cost if wrong: none; old and new codecs differ only for undefined slots, client and server ship together
+- Task 9: Ruling: snapshot download/upload use transferTimeoutMs (default 30 min) instead of the 15 s read timeout — a 1 GiB upload can't finish in 15 s — cost if wrong: a stalled transfer waits up to 30 min (server idle timeout is 2 min, which ends it sooner)
+- Task 9: Ruling: a 401 invalidates the cached access token and retries once without using up the network retry — covers a token revoked/rotated mid-session — cost if wrong: one extra request per 401
+- Task 9: Ruling: HttpStore installs the read methods from GRAPH_STORE_METHODS onto its prototype (interface/class merging) instead of 33 hand-written wrappers; setMetadata throws "read-only" — cost if wrong: none
+- Task 9: Ruling: parity test compares getStats with lastUpdated zeroed (Date.now() at call time on every backend); hung-server test counts HTTP requests, not TCP connections (undici opens a spare socket after an abort) — cost if wrong: none
+- Task 10: Ruling: server attach probe is client.getRepo(repoId), not getMetadata('schema_version') — SQLite graphs never store that key (only spanner-push writes it), so the brief's probe would report "no graph" for every server repo; getRepo also proves reachability + auth — cost if wrong: none
+- Task 10: Ruling: server routing added to openForQueries (the MCP engine/query-worker/CLI read path) as well as openAttached — the brief named only openAttached, which nothing in src calls; plain CodeGraph.open stays local-only (writer path) — cost if wrong: none
+- Task 10: Ruling: probe errors map ServerUnreachableError → AttachResolutionError('registry-unreachable'), 403 → "missing the cg-reader role" message — cost if wrong: none
+- Task 10: Ruling: hasAttachIdentity ignores a half-configured server env (resolveServerProfile throws) and falls back to the Spanner registry check — cost if wrong: a typo'd server env silently uses Spanner coords if present
+- Task 11: Ruling: engine and CLI share one configuredRepoRouter(env) in repo-router.ts (server profile → forServer, else Spanner coords, else null) instead of duplicating the precedence in two places; a half-configured server env is ignored there — cost if wrong: none
+- Task 11: Ruling: RepoRouter.forServer takes an optional { resolveFreshnessTtlMs } (needed to test republish freshness without a 5 s wait); createServerClient takes env — cost if wrong: none
+- Task 10: Ruling: server-first with NO Spanner fallback on repo-not-registered when both are configured — plan says server-first; silently mixing two backends would hide a missing publish — cost if wrong: a machine with both setups can't read Spanner-only repos via the default project
+- Task 12: Ruling: pull takes the clone's FileLock (.spannercg/spannercg.lock) for the whole swap rather than only checking it — refuses while index/sync/the MCP writer holds it, and keeps them out mid-swap — cost if wrong: none
+- Task 12: Ruling: pull deletes -wal/-shm/-journal sidecars before the atomic rename; sends If-None-Match only when a local db AND marker exist — cost if wrong: none
+- Task 12: Ruling: `publish --no-source` flag (commander negation) maps to includeSource=false; default includes bodies (agents without a checkout need them) — cost if wrong: none
+- Task 12: Ruling: `login` with SPANNERCG_OIDC_CLIENT_SECRET set prints that no login is needed (service account) instead of starting a device flow — cost if wrong: none
+- Task 12: Ruling: `connect --server` requires --issuer; --client-id defaults to spannercg-cli (the realm export in Task 13 uses that name) — cost if wrong: none
+- Task 13: Ruling: JwtVerifier gains discoveryBaseUrl (env CG_OIDC_DISCOVERY_URL) — in Compose (and behind internal DNS in production) the server can't reach Keycloak at the public issuer URL that tokens carry; the issuer check stays strict — "discoveryBaseUrl…" + config tests RED→GREEN — cost if wrong: none
+- Task 13: Ruling: dev Keycloak uses KC_HOSTNAME=http://localhost:${KC_PORT} + KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true; dev settings live in deploy/dev.env (`--env-file dev.env --profile dev`); Keycloak host port configurable via KC_PORT — cost if wrong: none
+- Task 13: Ruling: CI example pulls with --force (CI caches are disposable; a cached unpublished index would otherwise make pull refuse and break the retry path) — cost if wrong: none
+- Task 13: Ruling: realm export includes a dev user dev/dev (cg-admin) and a placeholder CI secret "dev-ci-secret-change-me" — dev profile only, documented — cost if wrong: someone imports the dev realm into production unchanged
+- Task 12: fixed an open CodeGraph (MCP watcher/catch-up sync) writing to the replaced file after a pull — Ruling: touch src/index.ts (brief scoped it out): every write path takes the lock via acquireWriteLock(), which then calls the existing reopenIfReplaced() (#925 mechanism) — "a CodeGraph that was open during a pull…" RED→GREEN; full suite 202 files / 3058 passed, only the baseline daemon-socket-fallback failure — cost if wrong: a reopen per write-lock acquisition when the file was replaced (a stat otherwise)
+- Final: Ruling: snapshot download (pull) requires cg-publisher, so engineers can't pull — CI-only by design (spec §5.2); engineers query the server instead — cost if wrong: an engineer wanting a local copy needs a role change
+- Final: Ruling: a malicious publisher's SQLite (expensive views/FTS) set aside — publishers are trusted CI service accounts — cost if wrong: a compromised CI token can slow the server
+- Final: Ruling: machine-config server block always wins over Spanner, no `disconnect` command — matches the Task 10 server-first ruling — cost if wrong: switching back means editing config.json
+- Final: Ruling: one explore may see mixed versions if a republish lands mid-call — acceptable for a code index — cost if wrong: one odd answer, corrected next call
+- Final: Ruling: `pull --force || true` in the CI example hides an auth failure until publish, which then fails loudly — cost if wrong: one confusing log line
+
+## Deferred minors
+
+- Task 1: minor (deferred): NaN/Infinity/-0 encode as null/0 like plain JSON; no GraphStore method returns them today
+- Task 7: minor (deferred): query errors echo ≤200 chars of the SQLite message (ruled earlier)
+- Task 7: minor (deferred): race between currentVersion() and the file read returns 500 (query) / repo_not_found (snapshot GET) when two publishes land in between
+- Task 8: minor (deferred): config dir stays 0755 when global-config created it first (credentials.json itself is 0600)
+- Task 8: minor (deferred): tmp credentials file left behind if renameSync fails (Windows EBUSY)
+- Task 8: minor (deferred): network/discovery errors don't name the issuer (bare "fetch failed", JSON SyntaxError on an HTML page)
+- Task 8: minor (deferred): device flow falls back to the POST-only device endpoint when no verification_uri; one network error during polling ends login
+- Task 8: minor (deferred): expires_in < 30s margin → every call re-discovers and refetches (no herd: calls are coalesced)
+- Task 8: minor (deferred): read-modify-write of credentials.json can lose an update between two different profiles
+- Task 9: minor (deferred): no tests for the 401 re-auth path, AuthRequiredError pass-through, PUT on network error, downloadSnapshot 304/ETag/partial cleanup (reviewer verified by reading + throwaway test)
+- Task 9: minor (deferred): a PUT whose 201 body stalls is reported as unreachable although the publish landed (the next publish gets 409 → pull and retry)
+- Task 10: minor (deferred): a new TokenProvider per open (each query worker does its own token grant)
+- Task 10: minor (deferred): hasAttachIdentity reads the machine config uncached on every root-walk level when probing for a server profile
+- Task 11: minor (deferred): configuredRepoRouter swallows a half-configured server env, so with no Spanner setup the user sees "no shared instance" instead of the missing variable (openForQueries does report it)
+- Task 11: minor (deferred): no tests for server+Spanner precedence, a machine-config server block (only env), or engine rebind Spanner→server on config change
+- Task 12: minor (deferred): runPublish doesn't take the lock (a publish during a local watcher sync could ship a mid-sync graph; CI runs steps sequentially)
+- Task 12: minor (deferred): pulled db keeps the snapshot's file_contents table locally (unused bloat)
+- Task 12: minor (deferred): pull doesn't compare the snapshot's schema version with the local CLI's
+- Task 12: minor (deferred): FileLock treats locks >2 min old as stale, so a very long pull download could lose the lock mid-swap
+- Task 12: minor (deferred): no assertion that the pulled graph contains the other clone's change; no reader-held-open case beyond the stale-handle test
+- Task 13: minor (deferred): main.ts stop() has no hard-exit timeout if registry.close() hangs
+- Task 13: minor (deferred): a Postgres-down boot logs an empty message for pg AggregateError (log err.code/stack)
+- Task 13: minor (deferred): compose production defaults (change-me password, localhost issuer) start silently; prefer ${VAR:?} with defaults only in dev.env
+- Task 13: minor (deferred): .dockerignore doesn't exclude .env*/*.db from the build context (nothing is copied into the image)
+- Task 13: minor (deferred): runtime image installs all prod deps incl. @google-cloud/spanner, which the server never imports
+- Final: minor (deferred): /query has no result-size or concurrency cap (getNodesByKind/getAllFiles on a big repo can stall the server for everyone)
+- Final: minor (deferred): literal `a//b` in a URL returns 404 rather than 400 (no filesystem access)
+- Final: minor (deferred): SPANNERCG_SERVER_TIMEOUT_MS applies per attempt, so a hung server takes ~2× plus token time
+- Final: minor (deferred): *.part files left after a server crash are never swept
