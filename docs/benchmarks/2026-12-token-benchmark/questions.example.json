@@ -1,0 +1,5 @@
+{
+  "flow": "In the <service> service, how does <operation> work end to end, from the API entry point down to the database write? Name the classes and methods involved.",
+  "lifecycle": "How does a <domain object> move through its states over time? Which scheduled tasks or actors drive each transition, and what does each one change?",
+  "cross": "How do the services authenticate incoming requests and check permissions? Trace it from the shared library to where one service plugs in."
+}
